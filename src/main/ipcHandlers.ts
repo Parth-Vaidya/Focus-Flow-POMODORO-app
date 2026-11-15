@@ -244,6 +244,34 @@ export function setupIpcHandlers({
     }
   });
 
+  ipcMain.handle(IPC.AUDIO_GET_BREAK_LIBRARY, () => {
+    try {
+      return localAudioService.getBreakTracks();
+    } catch (err) {
+      console.error('Failed to get break audio library:', err);
+      return [];
+    }
+  });
+
+  ipcMain.handle(IPC.AUDIO_OPEN_BREAK_FOLDER, () => {
+    try {
+      localAudioService.openBreakAudioFolder();
+      return { ok: true };
+    } catch (err) {
+      console.error('Failed to open break audio folder:', err);
+      return { ok: false, error: String(err) };
+    }
+  });
+
+  ipcMain.handle(IPC.AUDIO_REFRESH_BREAK_LIBRARY, () => {
+    try {
+      return localAudioService.getBreakTracks();
+    } catch (err) {
+      console.error('Failed to refresh break audio library:', err);
+      return [];
+    }
+  });
+
   ipcMain.handle(IPC.AUDIO_SOFT_WHITE_NOISE_STATUS, () => {
     try {
       const assetPath = localAudioService.getBundledSoftWhiteNoiseFile();

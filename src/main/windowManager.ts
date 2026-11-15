@@ -20,6 +20,7 @@ export class WindowManager {
   private isProgrammaticMove = false;
   private dragStartOffset: { x: number; y: number } | null = null;
   private dragWorkArea: Rectangle | null = null;
+  private mainWindowPromise: Promise<BrowserWindow> | null = null;
 
   constructor({ timerEngine, prefs }: { timerEngine: TimerEngine; prefs: PreferencesStore }) {
     this.timerEngine = timerEngine;
@@ -31,92 +32,115 @@ export class WindowManager {
   }
 
   async createMainWindow(): Promise<BrowserWindow> {
-    const primaryDisplay = screen.getPrimaryDisplay();
-    const { workArea } = primaryDisplay;
-
-    const targetWidth = 560;
-    const targetHeight = 700;
-
-    // Respect available screen workArea
-    const width = Math.min(targetWidth, workArea.width);
-    const height = Math.min(targetHeight, workArea.height);
-
-    // Keep window centered on open
-    const x = Math.round(workArea.x + (workArea.width - width) / 2);
-    const y = Math.round(workArea.y + (workArea.height - height) / 2);
-
-    this.mainWindow = new BrowserWindow({
-      width,
-      height,
-      x,
-      y,
-      minWidth: 440,
-      minHeight: 560,
-      center: true,
-      show: false,
-      backgroundColor: '#0f0f14',
-      titleBarStyle: process.platform === 'darwin' ? 'hiddenInset' : 'default',
-      webPreferences: {
-        preload: path.join(__dirname, '../preload/index.js'),
-        contextIsolation: true,
-        nodeIntegration: false,
-        sandbox: false, // needed for preload
-        webSecurity: true,
-      },
-    });
-
-    // Register ready-to-show BEFORE loadURL so it catches the event
-    this.mainWindow.once('ready-to-show', () => {
-      this.mainWindow?.show();
-      this.mainWindow?.focus();
-    });
-
-    this.mainWindow.webContents.on('did-fail-load', (_e, code, desc, url) => {
-      console.error(`Main window failed to load ${url}: [${code}] ${desc}`);
-    });
-
-    this.mainWindow.on('close', (e) => {
-      if (this.isQuitting) {
-        return;
+    if (this.mainWindow && !this.mainWindow.isDestroyed()) {
+      if (this.mainWindow.isMinimized()) {
+        this.mainWindow.restore();
       }
-
-      const timerState = this.timerEngine.getState();
-      const isSessionActive = timerState.status === 'running' || timerState.status === 'paused';
-
-      if (isSessionActive) {
-        // Active session or break: do NOT quit or destroy. Hide main window.
-        e.preventDefault();
-        this.isMainWindowDeliberatelyClosed = true;
-        this.mainWindow?.hide();
-      } else {
-        // Idle: user closed window while idle.
-        // On non-macOS, destroy the widget window too so app shuts down cleanly.
-        if (process.platform !== 'darwin') {
-          if (this.widgetWindow && !this.widgetWindow.isDestroyed()) {
-            this.widgetWindow.destroy();
-            this.widgetWindow = null;
-          }
-        }
+      if (!this.mainWindow.isVisible()) {
+        this.mainWindow.show();
       }
-    });
-
-    this.mainWindow.on('closed', () => {
-      this.mainWindow = null;
-    });
-
-    if (isDev) {
-      await this.mainWindow.loadURL(RENDERER_URL + '/index.html');
-    } else {
-      await this.mainWindow.loadFile(path.join(__dirname, '../../dist/index.html'));
-    }
-
-    // Ensure window is shown even if ready-to-show fired during loadURL
-    if (this.mainWindow && !this.mainWindow.isVisible()) {
-      this.mainWindow.show();
       this.mainWindow.focus();
+      return this.mainWindow;
     }
 
-    return this.mainWindow;
+    if (this.mainWindowPromise) {
+      return this.mainWindowPromise;
+    }
+
+    this.mainWindowPromise = (async () => {
+      try {
+        const primaryDisplay = screen.getPrimaryDisplay();
+        const { workArea } = primaryDisplay;
+
+        const targetWidth = 560;
+        const targetHeight = 700;
+
+        // Respect available screen workArea
+        const width = Math.min(targetWidth, workArea.width);
+        const height = Math.min(targetHeight, workArea.height);
+
+        // Keep window centered on open
+        const x = Math.round(workArea.x + (workArea.width - width) / 2);
+        const y = Math.round(workArea.y + (workArea.height - height) / 2);
+
+        this.mainWindow = new BrowserWindow({
+          width,
+          height,
+          x,
+          y,
+          minWidth: 440,
+          minHeight: 560,
+          center: true,
+          show: false,
+          backgroundColor: '#0f0f14',
+          titleBarStyle: process.platform === 'darwin' ? 'hiddenInset' : 'default',
+          webPreferences: {
+            preload: path.join(__dirname, '../preload/index.js'),
+            contextIsolation: true,
+            nodeIntegration: false,
+            sandbox: false, // needed for preload
+            webSecurity: true,
+          },
+        });
+
+        // Register ready-to-show BEFORE loadURL so it catches the event
+        this.mainWindow.once('ready-to-show', () => {
+          this.mainWindow?.show();
+          this.mainWindow?.focus();
+        });
+
+        this.mainWindow.webContents.on('did-fail-load', (_e, code, desc, url) => {
+          console.error(`Main window failed to load ${url}: [${code}] ${desc}`);
+        });
+
+        this.mainWindow.on('close', (e) => {
+          if (this.isQuitting) {
+            return;
+          }
+
+          const timerState = this.timerEngine.getState();
+          const isSessionActive = timerState.status === 'running' || timerState.status === 'paused';
+
+          if (isSessionActive) {
+            // Active session or break: do NOT quit or destroy. Hide main window.
+            e.preventDefault();
+            this.isMainWindowDeliberatelyClosed = true;
+            this.mainWindow?.hide();
+          } else {
+            // Idle: user closed window while idle.
+            // On non-macOS, destroy the widget window too so app shuts down cleanly.
+            if (process.platform !== 'darwin') {
+              if (this.widgetWindow && !this.widgetWindow.isDestroyed()) {
+                this.widgetWindow.destroy();
+                this.widgetWindow = null;
+              }
+            }
+          }
+        });
+
+        this.mainWindow.on('closed', () => {
+          this.mainWindow = null;
+        });
+
+        if (isDev) {
+          await this.mainWindow.loadURL(RENDERER_URL + '/index.html');
+        } else {
+          await this.mainWindow.loadFile(path.join(__dirname, '../../dist/index.html'));
+        }
+
+        // Ensure window is shown even if ready-to-show fired during loadURL
+        if (this.mainWindow && !this.mainWindow.isVisible()) {
+          this.mainWindow.show();
+          this.mainWindow.focus();
+        }
+
+        return this.mainWindow;
+      } finally {
+        this.mainWindowPromise = null;
+      }
+    })();
+
+    return this.mainWindowPromise;
   }
 
   async createWidgetWindow(show = false): Promise<BrowserWindow> {
@@ -399,12 +423,20 @@ export class WindowManager {
       if (this.isWidgetCompact) {
         this.setWidgetCompact(false);
       }
-      // If the main window was hidden during an active session and the session ended/completed,
-      // bring it back only if the user did NOT deliberately close it
-      if (this.mainWindow && !this.mainWindow.isDestroyed() && !this.mainWindow.isVisible()) {
-        if (!this.isMainWindowDeliberatelyClosed) {
+      // When the session cycle completes or returns to idle, FocusFlow must remain accessible.
+      // Reset deliberate close flag so main window can be displayed.
+      this.isMainWindowDeliberatelyClosed = false;
+
+      if (!this.mainWindow || this.mainWindow.isDestroyed()) {
+        this.createMainWindow();
+      } else {
+        if (this.mainWindow.isMinimized()) {
+          this.mainWindow.restore();
+        }
+        if (!this.mainWindow.isVisible()) {
           this.mainWindow.show();
         }
+        this.mainWindow.focus();
       }
     } else if (state.status === 'running' || state.status === 'paused') {
       // Keep widget visible during active cycle (focus sessions, short/long breaks, paused states)
@@ -446,6 +478,12 @@ export class WindowManager {
     }
     if (this.widgetWindow && !this.widgetWindow.isDestroyed()) {
       this.widgetWindow.webContents.send(IPC.THEMES_UPDATE, themes);
+    }
+  }
+
+  broadcastAlertSound(): void {
+    if (this.mainWindow && !this.mainWindow.isDestroyed()) {
+      this.mainWindow.webContents.send(IPC.AUDIO_ALERT);
     }
   }
 

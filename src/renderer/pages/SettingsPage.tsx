@@ -86,6 +86,7 @@ export default function SettingsPage() {
     isPlayingPreview,
     previewingTrackId,
     isPlaying,
+    currentSessionAudioType,
     softWhiteNoiseAvailable,
     softWhiteNoiseFileName,
     loadLibrary,
@@ -97,12 +98,28 @@ export default function SettingsPage() {
     selectAudioSource,
     stopPreview,
     setAudioVolume,
+    // Break audio
+    breakTracks,
+    loadingBreakLibrary,
+    selectedBreakTrackId,
+    isPlayingBreakPreview,
+    previewingBreakTrackId,
+    breakVolume,
+    loadBreakLibrary,
+    refreshBreakLibrary,
+    openBreakAudioFolder,
+    selectBreakTrack,
+    toggleBreakTrackSelection,
+    previewBreakTrack,
+    stopBreakPreview,
+    setBreakAudioVolume,
   } = useAudioStore();
 
   const [confirmClear, setConfirmClear] = useState(false);
   const [confirmReset, setConfirmReset] = useState(false);
   const [refreshingThemes, setRefreshingThemes] = useState(false);
   const [refreshingAudio, setRefreshingAudio] = useState(false);
+  const [refreshingBreakAudio, setRefreshingBreakAudio] = useState(false);
 
   const location = useLocation();
 
@@ -116,11 +133,12 @@ export default function SettingsPage() {
       location.hash === '#audio' ||
       location.hash === '#audio-settings' ||
       location.hash === '#audio-bgm' ||
+      location.hash === '#break-music' ||
       location.search.includes('section=audio');
 
     if (isAudioTarget) {
       const scrollTimer = setTimeout(() => {
-        const el = document.getElementById('audio-settings');
+        const el = document.getElementById(location.hash === '#break-music' ? 'break-music-settings' : 'audio-settings');
         if (el) {
           el.scrollIntoView({ behavior: 'smooth', block: 'start' });
           el.classList.add('ring-2', 'ring-primary', 'transition-all');
@@ -134,13 +152,17 @@ export default function SettingsPage() {
   useEffect(() => {
     loadThemes();
     loadLibrary();
+    loadBreakLibrary();
 
     return () => {
       if (useAudioStore.getState().isPlayingPreview) {
         useAudioStore.getState().stopPreview();
       }
+      if (useAudioStore.getState().isPlayingBreakPreview) {
+        useAudioStore.getState().stopBreakPreview();
+      }
     };
-  }, [loadThemes, loadLibrary]);
+  }, [loadThemes, loadLibrary, loadBreakLibrary]);
 
   const handleOpenThemesFolder = async () => {
     try {
@@ -190,6 +212,30 @@ export default function SettingsPage() {
     }
   };
 
+  const handleOpenBreakAudioFolder = async () => {
+    try {
+      const res = await openBreakAudioFolder();
+      if (res && !res.ok) {
+        toast(res.error || 'Failed to open break audio folder', 'error');
+      }
+    } catch {
+      toast('Failed to open break audio folder', 'error');
+    }
+  };
+
+  const handleRefreshBreakAudio = async () => {
+    setRefreshingBreakAudio(true);
+    try {
+      const res = await refreshBreakLibrary();
+      const count = res?.length ?? 0;
+      toast(`Break audio library refreshed (${count} track${count === 1 ? '' : 's'} found)`, 'success');
+    } catch {
+      toast('Failed to refresh break audio library', 'error');
+    } finally {
+      setRefreshingBreakAudio(false);
+    }
+  };
+
   const handleClearHistory = async () => {
     if (!confirmClear) { setConfirmClear(true); return; }
     await window.focusFlow.history.clear();
@@ -223,6 +269,13 @@ export default function SettingsPage() {
   const isNoisePreviewing = isPlayingPreview && previewingTrackId === 'soft-white-noise';
   const isTrackPreviewing = isPlayingPreview && previewingTrackId !== 'soft-white-noise';
 
+  // Break tracks state
+  const hasBreakTracks = breakTracks.length > 0;
+  const selectedBreakTrack = breakTracks.find(t => t.id === settings.breakAudioTrackId);
+  const currentBreakTrackValue = selectedBreakTrack ? selectedBreakTrack.id : (breakTracks[0]?.id || '');
+  const isBreakTrackPreviewing = isPlayingBreakPreview;
+  const previewingBreakTrack = breakTracks.find(t => t.id === previewingBreakTrackId);
+
   const handleToggleNoisePreview = () => {
     if (isNoisePreviewing) {
       stopPreview();
@@ -238,6 +291,17 @@ export default function SettingsPage() {
       const trackIdToPreview = currentTrackValue;
       if (trackIdToPreview) {
         previewTrack(trackIdToPreview);
+      }
+    }
+  };
+
+  const handleToggleBreakPreview = () => {
+    if (isBreakTrackPreviewing) {
+      stopBreakPreview();
+    } else {
+      const trackIdToPreview = currentBreakTrackValue;
+      if (trackIdToPreview) {
+        previewBreakTrack(trackIdToPreview);
       }
     }
   };
@@ -651,12 +715,12 @@ export default function SettingsPage() {
             </>
           )}
 
-          {/* Session Playback Indicator */}
-          {isPlaying && (
+          {/* Focus Session Playback Indicator */}
+          {isPlaying && currentSessionAudioType === 'focus' && (
             <div className="mx-0 my-2 px-3 py-1.5 rounded-lg bg-secondary/50 border border-border/40 text-xs text-muted-foreground flex items-center justify-between">
               <span className="flex items-center gap-1.5">
                 <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse" />
-                Session background audio is currently active ({settings.audioSource === 'tracks' ? (selectedTrack ? selectedTrack.name : 'My Music') : 'Soft White Noise'})
+                Focus background audio is active ({settings.audioSource === 'tracks' ? (selectedTrack ? selectedTrack.name : 'My Music') : 'Soft White Noise'})
               </span>
             </div>
           )}
@@ -665,8 +729,8 @@ export default function SettingsPage() {
 
           {/* Background Audio Volume */}
           <SettingRow
-            label="Background Audio Volume"
-            description="Set default volume level for background audio"
+            label="Focus Audio Volume"
+            description="Independent volume level for focus session background audio"
           >
             <div className="flex items-center gap-3 w-48">
               <Slider
@@ -682,27 +746,309 @@ export default function SettingsPage() {
               </span>
             </div>
           </SettingRow>
+        </div>
+      </section>
+
+      {/* Break Music */}
+      <section id="break-music-settings" className="mb-6 rounded-xl transition-all duration-300">
+        <h2 className="text-xs font-semibold uppercase tracking-widest text-muted-foreground mb-3">Break Music</h2>
+        <div className="bg-card rounded-xl border border-border px-4">
+          {/* Break Music Toggle */}
+          <SettingRow
+            label="Enable Break Music"
+            description="Play custom background music during short and long break sessions"
+            htmlFor="break-audio-enabled"
+          >
+            <Switch
+              id="break-audio-enabled"
+              checked={settings.breakAudioEnabled}
+              onCheckedChange={v => update({ breakAudioEnabled: v })}
+            />
+          </SettingRow>
+
+          {/* Break Music Configuration */}
+          {settings.breakAudioEnabled && (
+            <>
+              <Separator />
+
+              {/* Break Music Folder Controls */}
+              <SettingRow
+                label="Break Music Folder"
+                description="Manage audio tracks stored in your local FocusFlow break music folder"
+              >
+                <div className="flex items-center gap-2">
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    onClick={handleOpenBreakAudioFolder}
+                    className="flex items-center gap-1.5"
+                  >
+                    <FolderOpen className="w-3.5 h-3.5" />
+                    <span>Open Break Folder</span>
+                  </Button>
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    onClick={handleRefreshBreakAudio}
+                    disabled={refreshingBreakAudio}
+                    className="flex items-center gap-1.5"
+                  >
+                    <RefreshCw className={cn("w-3.5 h-3.5", refreshingBreakAudio && "animate-spin")} />
+                    <span>Refresh Library</span>
+                  </Button>
+                </div>
+              </SettingRow>
+
+              {/* Break Library Status */}
+              {loadingBreakLibrary ? (
+                <div className="mx-0 my-2 px-3 py-2 rounded-lg bg-muted/20 border border-border/40 text-xs text-muted-foreground">
+                  Scanning break music library...
+                </div>
+              ) : !hasBreakTracks ? (
+                <div className="mx-0 my-2 p-3 rounded-lg bg-muted/40 border border-border/60 text-xs text-muted-foreground">
+                  <p className="font-medium text-foreground/90 mb-1">No break music tracks found</p>
+                  <p>
+                    Add audio files (<code>.mp3</code>, <code>.wav</code>, <code>.ogg</code>, <code>.flac</code>, <code>.m4a</code>, <code>.aac</code>) into your break music folder. Click <strong>Open Break Folder</strong> to add tracks, then click <strong>Refresh Library</strong>.
+                  </p>
+                </div>
+              ) : (
+                <div className="mx-0 my-2 px-3 py-2 rounded-lg bg-muted/20 border border-border/40 text-xs text-muted-foreground flex items-center justify-between">
+                  <span>
+                    {breakTracks.length} track{breakTracks.length > 1 ? 's' : ''} discovered in break folder
+                  </span>
+                  <span className="text-[11px] text-muted-foreground/70">
+                    MP3, WAV, OGG, FLAC, M4A, AAC
+                  </span>
+                </div>
+              )}
+
+              {/* Track Selection & Preview */}
+              <Separator />
+              <SettingRow
+                label="Preferred Track"
+                description="Default break track for sessions and preview playback"
+              >
+                <div className="flex items-center gap-2">
+                  {hasBreakTracks ? (
+                    <Select
+                      value={currentBreakTrackValue}
+                      onValueChange={v => selectBreakTrack(v)}
+                    >
+                      <SelectTrigger className="w-52">
+                        <SelectValue />
+                      </SelectTrigger>
+                      <SelectContent>
+                        {breakTracks.map(t => (
+                          <SelectItem key={t.id} value={t.id}>
+                            <span className="truncate max-w-[180px] inline-block">{t.name}</span>
+                          </SelectItem>
+                        ))}
+                      </SelectContent>
+                    </Select>
+                  ) : (
+                    <Select disabled value="none">
+                      <SelectTrigger className="w-52 text-muted-foreground">
+                        <SelectValue placeholder="No tracks in break folder" />
+                      </SelectTrigger>
+                      <SelectContent>
+                        <SelectItem value="none">No tracks in break folder</SelectItem>
+                      </SelectContent>
+                    </Select>
+                  )}
+
+                  <Button
+                    variant={isBreakTrackPreviewing ? "secondary" : "outline"}
+                    size="sm"
+                    onClick={handleToggleBreakPreview}
+                    disabled={!hasBreakTracks}
+                    className="flex items-center gap-1.5 shrink-0"
+                    title={isBreakTrackPreviewing ? "Stop break preview" : "Preview break track"}
+                  >
+                    {isBreakTrackPreviewing ? (
+                      <>
+                        <Square className="w-3.5 h-3.5 fill-current text-primary" />
+                        <span className="text-xs">Stop</span>
+                      </>
+                    ) : (
+                      <>
+                        <Play className="w-3.5 h-3.5 fill-current" />
+                        <span className="text-xs">Preview</span>
+                      </>
+                    )}
+                  </Button>
+                </div>
+              </SettingRow>
+
+              {/* Preview Banner */}
+              {isBreakTrackPreviewing && previewingBreakTrack && (
+                <div className="mx-0 my-2 px-3 py-2 rounded-lg bg-primary/10 border border-primary/20 text-xs text-primary flex items-center justify-between">
+                  <div className="flex items-center gap-2">
+                    <Music className="w-3.5 h-3.5 animate-pulse shrink-0" />
+                    <span>Previewing Break Track: <strong>{previewingBreakTrack.name}</strong></span>
+                  </div>
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    onClick={stopBreakPreview}
+                    className="h-6 px-2 text-xs text-primary hover:text-primary hover:bg-primary/20"
+                  >
+                    Stop
+                  </Button>
+                </div>
+              )}
+
+              {/* Multi-track Selection Pool */}
+              {hasBreakTracks && breakTracks.length > 1 && (
+                <>
+                  <Separator />
+                  <div className="py-3">
+                    <div className="flex items-center justify-between mb-2">
+                      <div>
+                        <p className="text-sm font-medium">Break Playlist Selection</p>
+                        <p className="text-xs text-muted-foreground mt-0.5">
+                          Select one or more tracks for break sessions (or leave all unselected to include all tracks)
+                        </p>
+                      </div>
+                      <div className="flex items-center gap-1">
+                        <Button
+                          variant="ghost"
+                          size="sm"
+                          className="h-7 text-xs text-muted-foreground hover:text-foreground"
+                          onClick={() => update({ breakAudioTrackIds: breakTracks.map(t => t.id) })}
+                        >
+                          Select All
+                        </Button>
+                        <Button
+                          variant="ghost"
+                          size="sm"
+                          className="h-7 text-xs text-muted-foreground hover:text-foreground"
+                          onClick={() => update({ breakAudioTrackIds: [] })}
+                        >
+                          Clear
+                        </Button>
+                      </div>
+                    </div>
+
+                    <div className="flex flex-wrap gap-1.5 mt-2 max-h-36 overflow-y-auto p-1.5 rounded-lg bg-muted/20 border border-border/40">
+                      {breakTracks.map(track => {
+                        const isSelected = (settings.breakAudioTrackIds || []).includes(track.id);
+                        return (
+                          <button
+                            key={track.id}
+                            type="button"
+                            onClick={() => toggleBreakTrackSelection(track.id)}
+                            className={cn(
+                              "text-xs px-2.5 py-1 rounded-md border transition-all text-left truncate max-w-[200px] cursor-pointer",
+                              isSelected
+                                ? "bg-primary/15 border-primary/40 text-primary font-medium"
+                                : "bg-card/60 border-border/50 text-muted-foreground hover:border-border hover:text-foreground"
+                            )}
+                            title={track.name}
+                          >
+                            <span className="truncate">{track.name}</span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                </>
+              )}
+
+              <Separator />
+
+              {/* Break Playback Mode */}
+              <SettingRow
+                label="Break Playback Mode"
+                description="How tracks advance during break music playback"
+              >
+                <Select
+                  value={settings.breakAudioMode || 'sequential'}
+                  onValueChange={v => update({ breakAudioMode: v as AudioPlaybackMode })}
+                >
+                  <SelectTrigger className="w-52">
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="sequential">Sequential (In order)</SelectItem>
+                    <SelectItem value="shuffle">Shuffle (Random track)</SelectItem>
+                    <SelectItem value="single">Single (Repeat track)</SelectItem>
+                  </SelectContent>
+                </Select>
+              </SettingRow>
+
+              <Separator />
+
+              {/* Break Audio Volume */}
+              <SettingRow
+                label="Break Audio Volume"
+                description="Independent volume level for break sessions"
+              >
+                <div className="flex items-center gap-3 w-48">
+                  <Slider
+                    min={0} max={1} step={0.05}
+                    value={[settings.breakAudioVolume ?? 0.5]}
+                    onValueChange={([v]) => {
+                      setBreakAudioVolume(v);
+                    }}
+                    className="flex-1"
+                  />
+                  <span className="text-sm font-mono w-10 text-right tabular-nums">
+                    {Math.round((settings.breakAudioVolume ?? 0.5) * 100)}%
+                  </span>
+                </div>
+              </SettingRow>
+
+              {/* Break Session Playback Indicator */}
+              {isPlaying && currentSessionAudioType === 'break' && (
+                <div className="mx-0 my-2 px-3 py-1.5 rounded-lg bg-secondary/50 border border-border/40 text-xs text-muted-foreground flex items-center justify-between">
+                  <span className="flex items-center gap-1.5">
+                    <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse" />
+                    Break background music is currently active ({selectedBreakTrack ? selectedBreakTrack.name : 'Break Music'})
+                  </span>
+                </div>
+              )}
+            </>
+          )}
+        </div>
+      </section>
+
+      {/* Notifications & Alerts */}
+      <section id="notification-settings" className="mb-6 rounded-xl transition-all duration-300">
+        <h2 className="text-xs font-semibold uppercase tracking-widest text-muted-foreground mb-3">Notifications & Alerts</h2>
+        <div className="bg-card rounded-xl border border-border px-4">
+          {/* Desktop Notifications */}
+          <SettingRow label="Desktop Notifications" description="Show native OS notifications when sessions complete" htmlFor="notifications">
+            <Switch
+              id="notifications"
+              checked={settings.notificationsEnabled}
+              onCheckedChange={v => update({ notificationsEnabled: v })}
+            />
+          </SettingRow>
 
           <Separator />
 
-          {/* Break Session Playback Toggle */}
+          {/* Audible Session Notifications */}
           <SettingRow
-            label="Play background audio during breaks"
-            description="Allow background audio to continue during short and long breaks"
-            htmlFor="break-audio"
+            label="Audible session notifications"
+            description="Play native Windows notification sound on session completion"
+            htmlFor="audible-notifications"
           >
             <Switch
-              id="break-audio"
-              checked={settings.playAudioDuringBreaks}
-              disabled={!settings.audioEnabled}
-              onCheckedChange={v => update({ playAudioDuringBreaks: v })}
+              id="audible-notifications"
+              checked={settings.audibleNotificationEnabled ?? true}
+              disabled={!settings.notificationsEnabled}
+              onCheckedChange={v => update({ audibleNotificationEnabled: v })}
             />
           </SettingRow>
 
           <Separator />
 
           {/* Completion Alert Sound */}
-          <SettingRow label="Completion Alert Sound" description="Play a gentle chime when a session finishes" htmlFor="alert-sound">
+          <SettingRow
+            label="Completion Alert Sound"
+            description="Play in-app audio chime fallback when sessions finish"
+            htmlFor="alert-sound"
+          >
             <Switch
               id="alert-sound"
               checked={settings.alertSoundEnabled}
@@ -710,16 +1056,15 @@ export default function SettingsPage() {
             />
           </SettingRow>
 
-          <Separator />
-
-          {/* Desktop Notifications */}
-          <SettingRow label="Desktop Notifications" description="Show native OS notification when sessions complete" htmlFor="notifications">
-            <Switch
-              id="notifications"
-              checked={settings.notificationsEnabled}
-              onCheckedChange={v => update({ notificationsEnabled: v })}
-            />
-          </SettingRow>
+          {/* Windows Notification Guidance */}
+          {settings.notificationsEnabled && (
+            <div className="mx-0 my-3 p-3 rounded-lg bg-muted/30 border border-border/50 text-xs text-muted-foreground leading-relaxed">
+              <p className="font-medium text-foreground/90 mb-1">Windows Notification Sound Details</p>
+              <p>
+                FocusFlow requests the native Windows toast notification sound when focus or break sessions finish. If notifications appear without sound, verify that notifications and sounds for FocusFlow are enabled in <strong>Windows Settings &gt; System &gt; Notifications</strong>, and that Windows <strong>Focus Assist / Do Not Disturb</strong> is turned off. If native notifications are disabled or unsupported, FocusFlow will play the gentle internal chime fallback whenever Completion Alert Sound is enabled.
+              </p>
+            </div>
+          )}
         </div>
       </section>
 

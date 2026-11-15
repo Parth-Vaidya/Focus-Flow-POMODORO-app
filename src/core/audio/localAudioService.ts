@@ -24,14 +24,20 @@ export function isSoftWhiteNoiseFile(fileName: string): boolean {
 
 export class LocalAudioService {
   private audioDir: string;
+  private breakAudioDir: string;
 
   constructor() {
     this.audioDir = path.join(app.getPath('userData'), 'audio');
+    this.breakAudioDir = path.join(app.getPath('userData'), 'break-audio');
     this.initAudioDir();
   }
 
   getAudioDirectory(): string {
     return this.audioDir;
+  }
+
+  getBreakAudioDirectory(): string {
+    return this.breakAudioDir;
   }
 
   /**
@@ -118,9 +124,30 @@ Supported formats:
 - M4A (.m4a)
 - AAC (.aac)
 
-After adding or removing files, click "Refresh Library" in FocusFlow Settings -> Audio & Notifications.
+After adding or removing files, click "Refresh Library" in FocusFlow Settings -> Audio & BGM.
 `;
       fs.writeFileSync(readmePath, readmeContent, 'utf8');
+
+      if (!fs.existsSync(this.breakAudioDir)) {
+        fs.mkdirSync(this.breakAudioDir, { recursive: true });
+      }
+
+      const breakReadmePath = path.join(this.breakAudioDir, 'README.txt');
+      const breakReadmeContent = `FocusFlow Break Music Directory
+====================================
+Place your custom break music and audio files here to listen to them during short and long break sessions!
+
+Supported formats:
+- MP3 (.mp3)
+- WAV (.wav)
+- OGG (.ogg)
+- FLAC (.flac)
+- M4A (.m4a)
+- AAC (.aac)
+
+After adding or removing files, click "Refresh Library" in FocusFlow Settings -> Break Music.
+`;
+      fs.writeFileSync(breakReadmePath, breakReadmeContent, 'utf8');
     } catch (err) {
       console.warn('Failed to initialize audio directory:', err);
     }
@@ -137,8 +164,19 @@ After adding or removing files, click "Refresh Library" in FocusFlow Settings ->
     }
   }
 
+  openBreakAudioFolder(): void {
+    try {
+      if (!fs.existsSync(this.breakAudioDir)) {
+        fs.mkdirSync(this.breakAudioDir, { recursive: true });
+      }
+      shell.openPath(this.breakAudioDir);
+    } catch (err) {
+      console.error('Failed to open break audio folder:', err);
+    }
+  }
+
   /**
-   * Scans user-data audio directory for user music tracks.
+   * Scans user-data audio directory for focus music tracks.
    * Bundled application sounds are never included here.
    */
   getTracks(): AudioTrack[] {
@@ -174,5 +212,49 @@ After adding or removing files, click "Refresh Library" in FocusFlow Settings ->
     }
 
     return tracks;
+  }
+
+  /**
+   * Scans user-data break-audio directory for break music tracks.
+   */
+  getBreakTracks(): AudioTrack[] {
+    const tracks: AudioTrack[] = [];
+    try {
+      if (!fs.existsSync(this.breakAudioDir)) return [];
+      const files = fs.readdirSync(this.breakAudioDir);
+
+      for (const fileName of files) {
+        const ext = path.extname(fileName).toLowerCase();
+        if (!SUPPORTED_AUDIO_EXTENSIONS.includes(ext)) continue;
+
+        const fullPath = path.join(this.breakAudioDir, fileName);
+        try {
+          const stats = fs.statSync(fullPath);
+          if (!stats.isFile()) continue;
+
+          const baseName = path.basename(fileName, ext);
+          const formattedName = baseName.replace(/[-_]/g, ' ').trim() || fileName;
+
+          tracks.push({
+            id: 'break_' + Buffer.from(fileName).toString('base64'),
+            name: formattedName,
+            fileName,
+            path: fullPath,
+            sizeBytes: stats.size,
+          });
+        } catch {}
+      }
+    } catch (err) {
+      console.warn('Failed to scan break audio directory:', err);
+    }
+
+    return tracks;
+  }
+
+  /**
+   * Returns all local tracks from both focus and break directories.
+   */
+  getAllTracks(): AudioTrack[] {
+    return [...this.getTracks(), ...this.getBreakTracks()];
   }
 }

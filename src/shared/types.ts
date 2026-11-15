@@ -108,8 +108,15 @@ export interface AppSettings {
   audioMode: AudioPlaybackMode;
   audioTrackId: string | null;
   playAudioDuringBreaks: boolean;
+  // Break audio settings
+  breakAudioEnabled: boolean;
+  breakAudioVolume: number; // 0-1
+  breakAudioMode: AudioPlaybackMode;
+  breakAudioTrackId: string | null;
+  breakAudioTrackIds: string[];
   // Notifications & alerts
   notificationsEnabled: boolean;
+  audibleNotificationEnabled: boolean;
   alertSoundEnabled: boolean;
   // Floating widget
   widgetVisible: boolean;
@@ -193,6 +200,9 @@ export const IPC = {
   AUDIO_GET_LIBRARY: 'audio:get-library',
   AUDIO_OPEN_FOLDER: 'audio:open-folder',
   AUDIO_REFRESH_LIBRARY: 'audio:refresh-library',
+  AUDIO_GET_BREAK_LIBRARY: 'audio:get-break-library',
+  AUDIO_OPEN_BREAK_FOLDER: 'audio:open-break-folder',
+  AUDIO_REFRESH_BREAK_LIBRARY: 'audio:refresh-break-library',
   AUDIO_SOFT_WHITE_NOISE_STATUS: 'audio:soft-white-noise-status',
   AUDIO_ALERT: 'audio:alert',
 

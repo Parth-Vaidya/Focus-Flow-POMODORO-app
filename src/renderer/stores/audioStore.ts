@@ -1,10 +1,12 @@
 import { create } from 'zustand';
 import { AudioTrack, AudioPlaybackMode, BackgroundAudioSource } from '../../shared/types';
 import { useSettingsStore } from './settingsStore';
+import { useTimerStore } from './timerStore';
 
 interface AudioState {
   // Unified active source & playback status
   activeSource: BackgroundAudioSource | null;
+  currentSessionAudioType: 'focus' | 'break' | null;
   isPlaying: boolean;
   isPlayingPreview: boolean;
   previewingTrackId: string | null;
@@ -27,6 +29,15 @@ interface AudioState {
   loadingLibrary: boolean;
   selectedTrackId: string | null;
 
+  // Break audio library state (Break Music)
+  breakTracks: AudioTrack[];
+  loadingBreakLibrary: boolean;
+  selectedBreakTrackId: string | null;
+  selectedBreakTrackIds: string[];
+  isPlayingBreakPreview: boolean;
+  previewingBreakTrackId: string | null;
+  breakVolume: number;
+
   // Actions
   loadLibrary: () => Promise<void>;
   refreshLibrary: () => Promise<AudioTrack[]>;
@@ -39,12 +50,29 @@ interface AudioState {
   setAudioMode: (mode: AudioPlaybackMode) => Promise<void>;
   toggleBgm: () => Promise<void>;
 
+  // Break audio actions
+  loadBreakLibrary: () => Promise<void>;
+  refreshBreakLibrary: () => Promise<AudioTrack[]>;
+  openBreakAudioFolder: () => Promise<{ ok: boolean; error?: string }>;
+  selectBreakTrack: (trackId: string | null) => Promise<void>;
+  toggleBreakTrackSelection: (trackId: string) => Promise<void>;
+  previewBreakTrack: (trackId: string) => Promise<void>;
+  stopBreakPreview: () => void;
+  setBreakAudioVolume: (volume: number) => void;
+  applyLiveBreakVolume: (volume: number) => void;
+  setBreakAudioMode: (mode: AudioPlaybackMode) => Promise<void>;
+  playBreakTrack: (trackId: string, explicitPosition?: number) => Promise<boolean>;
+  playNextBreakTrack: () => Promise<boolean>;
+
   // Session background music methods
   playTrack: (trackId: string, explicitPosition?: number) => Promise<boolean>;
   pausePlayback: () => void;
   resumePlayback: () => Promise<boolean>;
   stopPlayback: () => void;
   playNextTrack: () => Promise<boolean>;
+
+  // Chime alert
+  playAlert: () => void;
 
   // Legacy alias for volume
   setVolume: (v: number) => void;
@@ -408,10 +436,12 @@ class LocalAudioPlayer {
 const localPlayer = new LocalAudioPlayer();
 
 let volumePersistenceTimer: NodeJS.Timeout | null = null;
+let breakVolumePersistenceTimer: NodeJS.Timeout | null = null;
 
 export const useAudioStore = create<AudioState>()((set, get) => ({
   // Unified active source & playback status
   activeSource: null,
+  currentSessionAudioType: null,
   isPlaying: false,
   isPlayingPreview: false,
   previewingTrackId: null,
@@ -445,6 +475,9 @@ export const useAudioStore = create<AudioState>()((set, get) => ({
     if (current.isPlayingPreview) {
       current.stopPreview();
     }
+    if (current.isPlayingBreakPreview) {
+      current.stopBreakPreview();
+    }
     if (current.isPlaying) {
       current.stopPlayback();
     }
@@ -460,11 +493,21 @@ export const useAudioStore = create<AudioState>()((set, get) => ({
   loadingLibrary: false,
   selectedTrackId: null,
 
+  // Break audio library state (Break Music)
+  breakTracks: [],
+  loadingBreakLibrary: false,
+  selectedBreakTrackId: null,
+  selectedBreakTrackIds: [],
+  isPlayingBreakPreview: false,
+  previewingBreakTrackId: null,
+  breakVolume: 0.5,
+
   // Library management
   loadLibrary: async () => {
     try {
       set({ loadingLibrary: true });
       get().checkSoftWhiteNoiseAsset();
+      get().loadBreakLibrary();
       const tracks = await window.focusFlow.audio.getLibrary();
       const settings = useSettingsStore.getState().settings;
       const activeTrackId = settings.audioTrackId;
@@ -507,6 +550,157 @@ export const useAudioStore = create<AudioState>()((set, get) => ({
     }
   },
 
+  // Break Library management
+  loadBreakLibrary: async () => {
+    try {
+      set({ loadingBreakLibrary: true });
+      const tracks = await window.focusFlow.audio.getBreakLibrary();
+      const settings = useSettingsStore.getState().settings;
+      set({
+        breakTracks: tracks || [],
+        selectedBreakTrackId: settings.breakAudioTrackId,
+        selectedBreakTrackIds: settings.breakAudioTrackIds || [],
+        breakVolume: typeof settings.breakAudioVolume === 'number' ? settings.breakAudioVolume : 0.5,
+        loadingBreakLibrary: false,
+      });
+    } catch (err) {
+      console.warn('Failed to load break audio library:', err);
+      set({ loadingBreakLibrary: false });
+    }
+  },
+
+  refreshBreakLibrary: async () => {
+    try {
+      set({ loadingBreakLibrary: true });
+      const tracks = await window.focusFlow.audio.refreshBreakLibrary();
+      const settings = useSettingsStore.getState().settings;
+      set({
+        breakTracks: tracks || [],
+        selectedBreakTrackId: settings.breakAudioTrackId,
+        selectedBreakTrackIds: settings.breakAudioTrackIds || [],
+        loadingBreakLibrary: false,
+      });
+      return tracks || [];
+    } catch (err) {
+      console.warn('Failed to refresh break audio library:', err);
+      set({ loadingBreakLibrary: false });
+      return [];
+    }
+  },
+
+  openBreakAudioFolder: async () => {
+    try {
+      return await window.focusFlow.audio.openBreakFolder();
+    } catch (err) {
+      console.error('Failed to open break audio folder:', err);
+      return { ok: false, error: String(err) };
+    }
+  },
+
+  selectBreakTrack: async (trackId: string | null) => {
+    if (get().isPlayingBreakPreview) {
+      get().stopBreakPreview();
+    }
+    set({ selectedBreakTrackId: trackId });
+    if (trackId) {
+      localPlayer.clearSavedPosition(trackId);
+    }
+    await useSettingsStore.getState().update({ breakAudioTrackId: trackId });
+  },
+
+  toggleBreakTrackSelection: async (trackId: string) => {
+    const current = get().selectedBreakTrackIds || [];
+    const next = current.includes(trackId)
+      ? current.filter(id => id !== trackId)
+      : [...current, trackId];
+    set({ selectedBreakTrackIds: next });
+    await useSettingsStore.getState().update({ breakAudioTrackIds: next });
+  },
+
+  previewBreakTrack: async (trackId: string) => {
+    const { previewingBreakTrackId, isPlayingBreakPreview } = get();
+    if (previewingBreakTrackId === trackId && isPlayingBreakPreview) {
+      get().stopBreakPreview();
+      return;
+    }
+
+    if (get().isPlayingPreview) {
+      get().stopPreview();
+    }
+    localPlayer.pause();
+
+    set({
+      previewingBreakTrackId: trackId,
+      isPlayingBreakPreview: true,
+      isPlaying: false,
+    });
+
+    const settings = useSettingsStore.getState().settings;
+    const vol = typeof settings.breakAudioVolume === 'number' ? settings.breakAudioVolume : 0.5;
+    const ok = await localPlayer.loadAndPlay(trackId, vol, 0);
+    if (!ok) {
+      set({
+        previewingBreakTrackId: null,
+        isPlayingBreakPreview: false,
+      });
+    }
+  },
+
+  stopBreakPreview: () => {
+    if (!get().isPlayingBreakPreview) return;
+    localPlayer.pause();
+    set({
+      previewingBreakTrackId: null,
+      isPlayingBreakPreview: false,
+    });
+  },
+
+  // Authoritative break volume
+  applyLiveBreakVolume: (vol: number) => {
+    const clamped = Math.max(0, Math.min(1, vol));
+    if (get().currentSessionAudioType === 'break' || get().isPlayingBreakPreview) {
+      localPlayer.setVolume(clamped);
+    }
+    set({ breakVolume: clamped });
+  },
+
+  setBreakAudioVolume: (vol: number) => {
+    const clamped = Math.max(0, Math.min(1, vol));
+
+    if (get().currentSessionAudioType === 'break' || get().isPlayingBreakPreview) {
+      localPlayer.setVolume(clamped);
+    }
+
+    set({ breakVolume: clamped });
+
+    const settingsState = useSettingsStore.getState();
+    if (settingsState.settings.breakAudioVolume !== clamped) {
+      useSettingsStore.setState({
+        settings: {
+          ...settingsState.settings,
+          breakAudioVolume: clamped,
+        },
+      });
+    }
+
+    if (breakVolumePersistenceTimer) {
+      clearTimeout(breakVolumePersistenceTimer);
+    }
+    breakVolumePersistenceTimer = setTimeout(async () => {
+      try {
+        await window.focusFlow.settings.set({
+          breakAudioVolume: clamped,
+        });
+      } catch (err) {
+        console.warn('Failed to persist break audio volume:', err);
+      }
+    }, 250);
+  },
+
+  setBreakAudioMode: async (mode: AudioPlaybackMode) => {
+    await useSettingsStore.getState().update({ breakAudioMode: mode });
+  },
+
   // Track selection & persistence
   selectTrack: async (trackId: string | null) => {
     if (get().isPlayingPreview) {
@@ -525,6 +719,10 @@ export const useAudioStore = create<AudioState>()((set, get) => ({
     if (previewingTrackId === 'soft-white-noise' && isPlayingPreview) {
       get().stopPreview();
       return false;
+    }
+
+    if (get().isPlayingBreakPreview) {
+      get().stopBreakPreview();
     }
 
     const available = await get().checkSoftWhiteNoiseAsset();
@@ -564,6 +762,10 @@ export const useAudioStore = create<AudioState>()((set, get) => ({
       return;
     }
 
+    if (get().isPlayingBreakPreview) {
+      get().stopBreakPreview();
+    }
+
     localPlayer.pause();
 
     set({
@@ -595,7 +797,9 @@ export const useAudioStore = create<AudioState>()((set, get) => ({
   // Authoritative single volume-update paths
   applyLiveVolume: (vol: number) => {
     const clamped = Math.max(0, Math.min(1, vol));
-    localPlayer.setVolume(clamped);
+    if (get().currentSessionAudioType !== 'break' && !get().isPlayingBreakPreview) {
+      localPlayer.setVolume(clamped);
+    }
     set({ volume: clamped });
   },
 
@@ -603,7 +807,9 @@ export const useAudioStore = create<AudioState>()((set, get) => ({
     const clamped = Math.max(0, Math.min(1, vol));
 
     // 1. Immediately update audio output volume without recreating nodes or restarting audio
-    localPlayer.setVolume(clamped);
+    if (get().currentSessionAudioType !== 'break' && !get().isPlayingBreakPreview) {
+      localPlayer.setVolume(clamped);
+    }
 
     // 2. Immediately update in-memory store volume
     set({ volume: clamped });
@@ -639,16 +845,31 @@ export const useAudioStore = create<AudioState>()((set, get) => ({
   },
 
   toggleBgm: async () => {
-    const settings = useSettingsStore.getState().settings;
-    const nextEnabled = !settings.audioEnabled;
+    const timerState = useTimerStore.getState().timerState;
+    const isBreak = timerState.sessionType === 'short-break' || timerState.sessionType === 'long-break';
 
-    if (!nextEnabled) {
-      set({ isManuallyPaused: true });
-      get().pausePlayback();
-      await useSettingsStore.getState().update({ audioEnabled: false });
+    if (isBreak) {
+      const settings = useSettingsStore.getState().settings;
+      const nextEnabled = !settings.breakAudioEnabled;
+      if (!nextEnabled) {
+        set({ isManuallyPaused: true });
+        get().stopPlayback();
+        await useSettingsStore.getState().update({ breakAudioEnabled: false });
+      } else {
+        set({ isManuallyPaused: false });
+        await useSettingsStore.getState().update({ breakAudioEnabled: true });
+      }
     } else {
-      set({ isManuallyPaused: false });
-      await useSettingsStore.getState().update({ audioEnabled: true });
+      const settings = useSettingsStore.getState().settings;
+      const nextEnabled = !settings.audioEnabled;
+      if (!nextEnabled) {
+        set({ isManuallyPaused: true });
+        get().stopPlayback();
+        await useSettingsStore.getState().update({ audioEnabled: false });
+      } else {
+        set({ isManuallyPaused: false });
+        await useSettingsStore.getState().update({ audioEnabled: true });
+      }
     }
   },
 
@@ -657,6 +878,9 @@ export const useAudioStore = create<AudioState>()((set, get) => ({
     if (get().isPlayingPreview) {
       get().stopPreview();
     }
+    if (get().isPlayingBreakPreview) {
+      get().stopBreakPreview();
+    }
     localPlayer.stop();
 
     const available = await get().checkSoftWhiteNoiseAsset();
@@ -664,6 +888,7 @@ export const useAudioStore = create<AudioState>()((set, get) => ({
       set({
         isPlaying: false,
         activeSource: null,
+        currentSessionAudioType: null,
       });
       return false;
     }
@@ -674,6 +899,7 @@ export const useAudioStore = create<AudioState>()((set, get) => ({
     set({
       isPlaying: ok,
       activeSource: ok ? 'white-noise' : null,
+      currentSessionAudioType: ok ? 'focus' : null,
       currentPlaybackTrackId: ok ? 'soft-white-noise' : get().currentPlaybackTrackId,
       isManuallyPaused: false,
     });
@@ -684,6 +910,9 @@ export const useAudioStore = create<AudioState>()((set, get) => ({
     if (get().isPlayingPreview) {
       get().stopPreview();
     }
+    if (get().isPlayingBreakPreview) {
+      get().stopBreakPreview();
+    }
 
     const settings = useSettingsStore.getState().settings;
     const vol = typeof settings.audioVolume === 'number' ? settings.audioVolume : 0.5;
@@ -691,6 +920,28 @@ export const useAudioStore = create<AudioState>()((set, get) => ({
     set({
       isPlaying: ok,
       activeSource: ok ? 'tracks' : null,
+      currentSessionAudioType: ok ? 'focus' : null,
+      currentPlaybackTrackId: ok ? trackId : get().currentPlaybackTrackId,
+      isManuallyPaused: false,
+    });
+    return ok;
+  },
+
+  playBreakTrack: async (trackId: string, explicitPosition?: number) => {
+    if (get().isPlayingPreview) {
+      get().stopPreview();
+    }
+    if (get().isPlayingBreakPreview) {
+      get().stopBreakPreview();
+    }
+
+    const settings = useSettingsStore.getState().settings;
+    const vol = typeof settings.breakAudioVolume === 'number' ? settings.breakAudioVolume : 0.5;
+    const ok = await localPlayer.loadAndPlay(trackId, vol, explicitPosition);
+    set({
+      isPlaying: ok,
+      activeSource: ok ? 'tracks' : null,
+      currentSessionAudioType: ok ? 'break' : null,
       currentPlaybackTrackId: ok ? trackId : get().currentPlaybackTrackId,
       isManuallyPaused: false,
     });
@@ -705,26 +956,88 @@ export const useAudioStore = create<AudioState>()((set, get) => ({
   },
 
   resumePlayback: async () => {
-    const { activeSource, currentPlaybackTrackId, tracks } = get();
+    const { currentSessionAudioType, activeSource, currentPlaybackTrackId, tracks, breakTracks } = get();
     const settings = useSettingsStore.getState().settings;
+    const timerState = useTimerStore.getState().timerState;
+    const isBreak = timerState.sessionType === 'short-break' || timerState.sessionType === 'long-break';
+    const isRunning = timerState.status === 'running';
+
+    if (!isRunning) {
+      return false;
+    }
+
+    if (isBreak) {
+      if (!settings.breakAudioEnabled) {
+        get().stopPlayback();
+        return false;
+      }
+
+      const selectedIds = settings.breakAudioTrackIds || [];
+      const pool = selectedIds.length > 0
+        ? breakTracks.filter(t => selectedIds.includes(t.id))
+        : breakTracks;
+      const effectivePool = pool.length > 0 ? pool : breakTracks;
+
+      if (!effectivePool || effectivePool.length === 0) {
+        get().stopPlayback();
+        return false;
+      }
+
+      let ok = false;
+      if (currentSessionAudioType === 'break') {
+        ok = await localPlayer.resume();
+      }
+
+      if (!ok) {
+        const targetId =
+          currentPlaybackTrackId ||
+          localPlayer.getCurrentTrackId() ||
+          settings.breakAudioTrackId ||
+          (effectivePool[0]?.id ?? null);
+        if (targetId && effectivePool.some(t => t.id === targetId)) {
+          ok = await get().playBreakTrack(targetId);
+        }
+      } else {
+        set({
+          isPlaying: true,
+          currentSessionAudioType: 'break',
+          isManuallyPaused: false,
+        });
+      }
+      return ok;
+    }
+
+    // Focus session resume
+    if (timerState.sessionType !== 'focus' || !settings.audioEnabled) {
+      get().stopPlayback();
+      return false;
+    }
+
     const vol = typeof settings.audioVolume === 'number' ? settings.audioVolume : 0.5;
     const source = settings.audioSource || 'white-noise';
 
     if (source === 'white-noise' || activeSource === 'white-noise') {
-      let ok = await localPlayer.resume();
+      let ok = false;
+      if (currentSessionAudioType === 'focus') {
+        ok = await localPlayer.resume();
+      }
       if (!ok) {
         ok = await get().playSoftWhiteNoise();
       } else {
         set({
           isPlaying: true,
           activeSource: 'white-noise',
+          currentSessionAudioType: 'focus',
           currentPlaybackTrackId: 'soft-white-noise',
           isManuallyPaused: false,
         });
       }
       return ok;
     } else {
-      let ok = await localPlayer.resume();
+      let ok = false;
+      if (currentSessionAudioType === 'focus') {
+        ok = await localPlayer.resume();
+      }
       if (!ok) {
         const targetId =
           currentPlaybackTrackId ||
@@ -739,6 +1052,7 @@ export const useAudioStore = create<AudioState>()((set, get) => ({
       set({
         isPlaying: ok,
         activeSource: ok ? 'tracks' : null,
+        currentSessionAudioType: ok ? 'focus' : null,
         isManuallyPaused: false,
         currentPlaybackTrackId: ok ? activeId : currentPlaybackTrackId,
       });
@@ -751,7 +1065,10 @@ export const useAudioStore = create<AudioState>()((set, get) => ({
     set({
       isPlaying: false,
       isPlayingPreview: false,
+      isPlayingBreakPreview: false,
       previewingTrackId: null,
+      previewingBreakTrackId: null,
+      currentSessionAudioType: null,
     });
   },
 
@@ -766,16 +1083,36 @@ export const useAudioStore = create<AudioState>()((set, get) => ({
     }
     return await get().playTrack(nextId, 0);
   },
+
+  playNextBreakTrack: async () => {
+    const state = get();
+    const settings = useSettingsStore.getState().settings;
+    const mode = settings.breakAudioMode || 'sequential';
+    const selectedIds = settings.breakAudioTrackIds || [];
+    const pool = selectedIds.length > 0
+      ? state.breakTracks.filter(t => selectedIds.includes(t.id))
+      : state.breakTracks;
+    const effectivePool = pool.length > 0 ? pool : state.breakTracks;
+    const nextId = getNextTrackId(localPlayer.getCurrentTrackId(), mode, effectivePool);
+    if (!nextId) {
+      get().stopPlayback();
+      return false;
+    }
+    return await get().playBreakTrack(nextId, 0);
+  },
+
+  playAlert: () => {
+    playAlertSound();
+  },
 }));
 
 // Wire track completion and error handling
 localPlayer.setEndedCallback(() => {
   const state = useAudioStore.getState();
 
-  // If preview was playing, handle preview loop or end
+  // If focus preview was playing, handle preview loop or end
   if (state.isPlayingPreview) {
     if (state.previewingTrackId === 'soft-white-noise') {
-      // Loop soft white noise preview
       const settings = useSettingsStore.getState().settings;
       const vol = typeof settings.audioVolume === 'number' ? settings.audioVolume : 0.5;
       localPlayer.loadAndPlay('soft-white-noise', vol, 0);
@@ -788,6 +1125,15 @@ localPlayer.setEndedCallback(() => {
     return;
   }
 
+  // If break preview was playing
+  if (state.isPlayingBreakPreview) {
+    useAudioStore.setState({
+      isPlayingBreakPreview: false,
+      previewingBreakTrackId: null,
+    });
+    return;
+  }
+
   // Clear saved position for completed track
   const current = localPlayer.getCurrentTrackId();
   if (current) {
@@ -796,7 +1142,47 @@ localPlayer.setEndedCallback(() => {
 
   // If session music is playing, handle playback mode
   if (state.isPlaying) {
+    // 1. Break session music ended
+    if (state.currentSessionAudioType === 'break') {
+      const settings = useSettingsStore.getState().settings;
+      const timerState = useTimerStore.getState().timerState;
+      const isBreak = timerState.sessionType === 'short-break' || timerState.sessionType === 'long-break';
+
+      if (!settings.breakAudioEnabled || !isBreak || timerState.status !== 'running') {
+        useAudioStore.getState().stopPlayback();
+        return;
+      }
+
+      const mode = settings.breakAudioMode || 'sequential';
+      if (mode === 'single') {
+        const pool = state.breakTracks;
+        const trackExists = current && pool.some(t => t.id === current);
+        const trackToPlay = trackExists ? current : (pool[0]?.id || null);
+        if (trackToPlay) {
+          const vol = typeof settings.breakAudioVolume === 'number' ? settings.breakAudioVolume : 0.5;
+          localPlayer.loadAndPlay(trackToPlay, vol, 0).then(ok => {
+            if (!ok) {
+              useAudioStore.setState({ isPlaying: false });
+            }
+          });
+        } else {
+          useAudioStore.setState({ isPlaying: false });
+        }
+      } else {
+        useAudioStore.getState().playNextBreakTrack();
+      }
+      return;
+    }
+
+    // 2. Focus session music ended
     const settings = useSettingsStore.getState().settings;
+    const timerState = useTimerStore.getState().timerState;
+
+    if (!settings.audioEnabled || timerState.sessionType !== 'focus' || timerState.status !== 'running') {
+      useAudioStore.getState().stopPlayback();
+      return;
+    }
+
     const currentSource = settings.audioSource || 'white-noise';
 
     // If source is Soft White Noise, loop it continuously
@@ -837,6 +1223,9 @@ localPlayer.setErrorCallback((err) => {
   useAudioStore.setState({
     isPlaying: false,
     isPlayingPreview: false,
+    isPlayingBreakPreview: false,
     previewingTrackId: null,
+    previewingBreakTrackId: null,
+    currentSessionAudioType: null,
   });
 });

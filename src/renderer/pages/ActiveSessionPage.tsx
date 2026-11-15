@@ -19,8 +19,12 @@ export default function ActiveSessionPage() {
   const navigate = useNavigate();
   const { timerState, pause, resume, skip, restart, stop } = useTimerStore();
   const settings = useSettingsStore(s => s.settings);
-  const { isPlaying, toggleBgm, tracks } = useAudioStore();
+  const { isPlaying, toggleBgm, tracks, breakTracks } = useAudioStore();
   const currentTrack = tracks.find(t => t.id === settings.audioTrackId);
+  const currentBreakTrack = breakTracks.find(t => t.id === settings.breakAudioTrackId);
+
+  const isBreakSession = timerState.sessionType === 'short-break' || timerState.sessionType === 'long-break';
+  const isAudioActive = isBreakSession ? settings.breakAudioEnabled : settings.audioEnabled;
 
   const sessionInfo = SESSION_LABELS[timerState.sessionType] || SESSION_LABELS.focus;
   const isRunning = timerState.status === 'running';
@@ -157,17 +161,21 @@ export default function ActiveSessionPage() {
             onClick={toggleBgm}
             className={cn(
               'flex items-center gap-1.5 text-xs px-3 py-1.5 rounded-md border transition-colors cursor-pointer',
-              settings.audioEnabled
+              isAudioActive
                 ? 'border-primary bg-primary/10 text-primary'
                 : 'border-border text-muted-foreground hover:text-foreground'
             )}
-            aria-label={settings.audioEnabled ? 'Disable BGM' : 'Enable BGM'}
+            aria-label={isAudioActive ? 'Disable BGM' : 'Enable BGM'}
             title={
-              settings.audioEnabled
-                ? (settings.audioSource !== 'tracks'
-                    ? 'BGM: Enabled (Soft White Noise)'
-                    : (currentTrack ? `BGM: Enabled (${currentTrack.name})` : 'BGM: Enabled (My Music)'))
-                : 'BGM: Disabled (Click to enable)'
+              isBreakSession
+                ? (settings.breakAudioEnabled
+                    ? (currentBreakTrack ? `Break Music: Enabled (${currentBreakTrack.name})` : 'Break Music: Enabled')
+                    : 'Break Music: Disabled (Click to enable)')
+                : (settings.audioEnabled
+                    ? (settings.audioSource !== 'tracks'
+                        ? 'Focus BGM: Enabled (Soft White Noise)'
+                        : (currentTrack ? `Focus BGM: Enabled (${currentTrack.name})` : 'Focus BGM: Enabled (My Music)'))
+                    : 'Focus BGM: Disabled (Click to enable)')
             }
           >
             <Music className="w-3.5 h-3.5" />

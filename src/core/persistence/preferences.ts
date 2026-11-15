@@ -38,7 +38,17 @@ export class PreferencesStore {
     const raw = this.store.store as AppSettings;
     const merged = { ...DEFAULT_SETTINGS, ...raw };
     if (merged && (merged.audioSource === 'soft-white-noise' || (merged.audioSource as string) === 'brown-noise')) {
-      return { ...merged, audioSource: 'white-noise' };
+      merged.audioSource = 'white-noise';
+    }
+    // Backward compatibility: if breakAudioEnabled is not explicitly set, inherit from playAudioDuringBreaks
+    if (raw && raw.breakAudioEnabled === undefined && raw.playAudioDuringBreaks !== undefined) {
+      merged.breakAudioEnabled = raw.playAudioDuringBreaks;
+    }
+    if (raw && raw.audibleNotificationEnabled === undefined) {
+      merged.audibleNotificationEnabled = true;
+    }
+    if (!Array.isArray(merged.breakAudioTrackIds)) {
+      merged.breakAudioTrackIds = [];
     }
     return merged;
   }
@@ -89,6 +99,9 @@ export class PreferencesStore {
     if ('audioVolume' in result && typeof result.audioVolume === 'number') {
       result.audioVolume = Math.max(0, Math.min(1, result.audioVolume));
     }
+    if ('breakAudioVolume' in result && typeof result.breakAudioVolume === 'number') {
+      result.breakAudioVolume = Math.max(0, Math.min(1, result.breakAudioVolume));
+    }
     if ('audioSource' in result && typeof result.audioSource === 'string') {
       if ((result.audioSource as string) === 'brown-noise' || (result.audioSource as string) === 'soft-white-noise') {
         result.audioSource = 'white-noise';
@@ -101,6 +114,14 @@ export class PreferencesStore {
       if (!['single', 'sequential', 'shuffle'].includes(result.audioMode)) {
         result.audioMode = 'sequential';
       }
+    }
+    if ('breakAudioMode' in result && typeof result.breakAudioMode === 'string') {
+      if (!['single', 'sequential', 'shuffle'].includes(result.breakAudioMode)) {
+        result.breakAudioMode = 'sequential';
+      }
+    }
+    if ('breakAudioTrackIds' in result && !Array.isArray(result.breakAudioTrackIds)) {
+      result.breakAudioTrackIds = [];
     }
     if ('widgetDockEdge' in result && typeof result.widgetDockEdge === 'string') {
       if (!['left', 'right', 'top', 'bottom'].includes(result.widgetDockEdge)) {

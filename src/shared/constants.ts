@@ -16,8 +16,15 @@ export const DEFAULT_SETTINGS = {
   audioMode: 'sequential' as const,
   audioTrackId: null as string | null,
   playAudioDuringBreaks: false,
+  // Break audio defaults
+  breakAudioEnabled: false,
+  breakAudioVolume: 0.5,
+  breakAudioMode: 'sequential' as const,
+  breakAudioTrackId: null as string | null,
+  breakAudioTrackIds: [] as string[],
   // Notifications & alerts
   notificationsEnabled: true,
+  audibleNotificationEnabled: true,
   alertSoundEnabled: true,
   // Widget defaults
   widgetVisible: true,

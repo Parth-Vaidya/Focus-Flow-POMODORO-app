@@ -85,9 +85,19 @@ const focusFlowAPI = {
     getLibrary: (): Promise<AudioTrack[]> => ipcRenderer.invoke(IPC.AUDIO_GET_LIBRARY),
     openFolder: (): Promise<{ ok: boolean; error?: string }> => ipcRenderer.invoke(IPC.AUDIO_OPEN_FOLDER),
     refreshLibrary: (): Promise<AudioTrack[]> => ipcRenderer.invoke(IPC.AUDIO_REFRESH_LIBRARY),
+    getBreakLibrary: (): Promise<AudioTrack[]> => ipcRenderer.invoke(IPC.AUDIO_GET_BREAK_LIBRARY),
+    openBreakFolder: (): Promise<{ ok: boolean; error?: string }> => ipcRenderer.invoke(IPC.AUDIO_OPEN_BREAK_FOLDER),
+    refreshBreakLibrary: (): Promise<AudioTrack[]> => ipcRenderer.invoke(IPC.AUDIO_REFRESH_BREAK_LIBRARY),
     getSoftWhiteNoiseStatus: (): Promise<{ available: boolean; path?: string; fileName?: string }> =>
       ipcRenderer.invoke(IPC.AUDIO_SOFT_WHITE_NOISE_STATUS),
     playAlert: () => ipcRenderer.invoke(IPC.AUDIO_ALERT),
+    onAlert: (cb: () => void) => {
+      const listener = () => cb();
+      ipcRenderer.on(IPC.AUDIO_ALERT, listener);
+      return () => {
+        ipcRenderer.removeListener(IPC.AUDIO_ALERT, listener);
+      };
+    },
   },
 
   // Themes

@@ -25,6 +25,7 @@ export default function App() {
     useTimerStore.getState().syncFromMain();
     useTimerStore.getState().checkRecovery();
     useAudioStore.getState().loadLibrary();
+    useAudioStore.getState().loadBreakLibrary();
 
     // 2. Persistent background audio timer lifecycle coordinator
     const cleanupAudioLifecycle = initAudioLifecycle();
@@ -42,9 +43,15 @@ export default function App() {
       navigateRef.current(route);
     });
 
+    // 5. Listen for fallback audio alert chime from main process
+    const unsubAlert = window.focusFlow.audio?.onAlert?.(() => {
+      useAudioStore.getState().playAlert();
+    });
+
     return () => {
       unsubTimer?.();
       unsubNavigate?.();
+      unsubAlert?.();
       cleanupAudioLifecycle?.();
     };
   }, []);

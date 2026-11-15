@@ -35,6 +35,11 @@ if (!gotLock) {
   process.exit(0);
 }
 
+// Ensure Windows notification toast routing and system sound attribution
+if (process.platform === 'win32') {
+  app.setAppUserModelId('com.focusflow.app');
+}
+
 let windowManager: WindowManager;
 let timerEngine: TimerEngine;
 let db: Database;
@@ -43,6 +48,7 @@ let recovery: RecoveryStore;
 let audioManager: AudioManager;
 let themeService: ThemeService;
 let localAudioService: LocalAudioService;
+let lastNotifiedSessionId: string | null = null;
 
 app.whenReady().then(async () => {
   // Initialize stores
@@ -96,22 +102,32 @@ app.whenReady().then(async () => {
         });
       }
 
-      const tracks = localAudioService.getTracks();
+      const tracks = localAudioService.getAllTracks();
       const track = tracks.find(t => t.id === trackId);
       if (!track) {
         return new Response('Track not found', { status: 404 });
       }
 
       const audioDir = localAudioService.getAudioDirectory();
-      if (!fs.existsSync(audioDir) || !fs.existsSync(track.path)) {
+      const breakAudioDir = localAudioService.getBreakAudioDirectory();
+      if (!fs.existsSync(track.path)) {
         return new Response('File not found', { status: 404 });
       }
 
-      // Security check: resolve symlinks and assert file is inside designated audio directory
-      const realAudioDir = fs.realpathSync(audioDir);
+      // Security check: resolve symlinks and assert file is inside designated audio directory or break audio directory
       const realTrackPath = fs.realpathSync(track.path);
-      const relative = path.relative(realAudioDir.toLowerCase(), realTrackPath.toLowerCase());
-      if (relative.startsWith('..') || path.isAbsolute(relative)) {
+      const isInsideDir = (parentDir: string): boolean => {
+        if (!fs.existsSync(parentDir)) return false;
+        try {
+          const realParent = fs.realpathSync(parentDir);
+          const relative = path.relative(realParent.toLowerCase(), realTrackPath.toLowerCase());
+          return !relative.startsWith('..') && !path.isAbsolute(relative);
+        } catch {
+          return false;
+        }
+      };
+
+      if (!isInsideDir(audioDir) && !isInsideDir(breakAudioDir)) {
         return new Response('Access denied', { status: 403 });
       }
 
@@ -144,21 +160,45 @@ app.whenReady().then(async () => {
     onSessionComplete: async (record) => {
       db.insertSession(record);
       const currentSettings = prefs.getAll();
-      // Play alert only on natural completion
-      if (currentSettings.alertSoundEnabled && record.status === 'completed') {
-        audioManager.playAlert();
-      }
-      // Desktop notification
-      if (currentSettings.notificationsEnabled && Notification.isSupported() && record.status === 'completed') {
-        const title = record.sessionType === 'focus'
-          ? '✅ Focus session complete!'
-          : record.sessionType === 'short-break'
-            ? '☕ Short break over'
-            : '🧘 Long break over';
-        const body = record.sessionType === 'focus'
-          ? 'Time for a break.'
-          : 'Ready to focus?';
-        new Notification({ title, body, silent: true }).show();
+      const isNaturalCompletion = record.status === 'completed';
+
+      if (isNaturalCompletion && record.id !== lastNotifiedSessionId) {
+        lastNotifiedSessionId = record.id;
+        const audible = currentSettings.audibleNotificationEnabled ?? true;
+        const notificationsOn = currentSettings.notificationsEnabled && Notification.isSupported();
+
+        // 1. Native Windows toast notification
+        if (notificationsOn) {
+          const title = record.sessionType === 'focus'
+            ? '✅ Focus session complete!'
+            : record.sessionType === 'short-break'
+              ? '☕ Short break over'
+              : '🧘 Long break over';
+          const body = record.sessionType === 'focus'
+            ? 'Time for a break.'
+            : 'Ready to focus?';
+
+          try {
+            // silent: !audible requests the Windows default system notification sound when audible is true
+            new Notification({
+              title,
+              body,
+              silent: !audible,
+            }).show();
+          } catch (notifErr) {
+            console.warn('Failed to show native notification:', notifErr);
+          }
+        }
+
+        // 2. Audible notification sound handling:
+        // Avoid playing two sounds for the same transition!
+        // - If native toast sound was requested (notificationsOn && audible), native Windows sound plays.
+        // - If native toast sound was NOT requested (desktop notifications off, unsupported, or silent: true),
+        //   and Completion Alert Sound is enabled, trigger the in-app gentle chime.
+        const nativeSoundRequested = notificationsOn && audible;
+        if (!nativeSoundRequested && currentSettings.alertSoundEnabled) {
+          windowManager?.broadcastAlertSound();
+        }
       }
     },
     onRecoverySave: (state) => {
@@ -187,11 +227,7 @@ app.whenReady().then(async () => {
   });
 
   app.on('activate', () => {
-    if (BrowserWindow.getAllWindows().length === 0) {
-      windowManager.createMainWindow();
-    } else {
-      windowManager.focusMainWindow();
-    }
+    windowManager?.focusMainWindow();
   });
 });
 
