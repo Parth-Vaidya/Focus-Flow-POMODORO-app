@@ -1,8 +1,9 @@
-import { app, BrowserWindow, ipcMain, Notification, nativeTheme, protocol, net } from 'electron';
+import { app, BrowserWindow, ipcMain, Notification, nativeTheme, protocol, net, powerMonitor, screen } from 'electron';
 import path from 'path';
 import fs from 'fs';
 import { pathToFileURL } from 'url';
 import { WindowManager } from './windowManager';
+import { TrayManager } from './trayManager';
 import { setupIpcHandlers } from './ipcHandlers';
 import { TimerEngine } from '../core/timer/timerEngine';
 import { Database } from '../core/persistence/db';
@@ -41,6 +42,7 @@ if (process.platform === 'win32') {
 }
 
 let windowManager: WindowManager;
+let trayManager: TrayManager | null = null;
 let timerEngine: TimerEngine;
 let db: Database;
 let prefs: PreferencesStore;
@@ -156,6 +158,7 @@ app.whenReady().then(async () => {
     settings,
     onStateChange: (state) => {
       windowManager?.broadcastTimerState(state);
+      trayManager?.updateMenu(state);
     },
     onSessionComplete: async (record) => {
       db.insertSession(record);
@@ -213,6 +216,23 @@ app.whenReady().then(async () => {
   // Window manager
   windowManager = new WindowManager({ timerEngine, prefs });
 
+  // Persistent system tray icon & context menu
+  trayManager = new TrayManager({
+    windowManager,
+    timerEngine,
+    onQuitRequested: () => {
+      windowManager?.setQuitting(true);
+      const state = timerEngine?.getState();
+      if (state && (state.status === 'running' || state.status === 'paused')) {
+        recovery?.save({ timerState: state, savedAt: Date.now(), appVersion: APP_VERSION });
+      }
+      trayManager?.destroy();
+      windowManager?.destroyAllWindows();
+      app.quit();
+    },
+  });
+  trayManager.init();
+
   // IPC handlers: must be registered before creating windows so renderer initial calls succeed
   setupIpcHandlers({ timerEngine, windowManager, db, prefs, recovery, audioManager, themeService, localAudioService, ipcMain });
 
@@ -228,6 +248,18 @@ app.whenReady().then(async () => {
 
   app.on('activate', () => {
     windowManager?.focusMainWindow();
+  });
+
+  powerMonitor.on('suspend', () => {
+    windowManager?.handleSystemSuspend();
+  });
+
+  powerMonitor.on('resume', () => {
+    windowManager?.handleSystemResume();
+  });
+
+  screen.on('display-metrics-changed', () => {
+    windowManager?.reconcileWidgetAfterWake();
   });
 });
 
@@ -249,6 +281,7 @@ app.on('before-quit', () => {
   if (state && (state.status === 'running' || state.status === 'paused')) {
     recovery?.save({ timerState: state, savedAt: Date.now(), appVersion: APP_VERSION });
   }
+  trayManager?.destroy();
   timerEngine?.destroy();
   audioManager?.destroy();
 });

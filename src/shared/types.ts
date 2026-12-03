@@ -141,6 +141,19 @@ export interface WidgetPosition {
   edge: 'left' | 'right' | 'top' | 'bottom';
 }
 
+export interface WidgetSyncPayload {
+  isCompact: boolean;
+  resetTransient?: boolean;
+  isHovered?: boolean;
+}
+
+export interface TaskItem {
+  id: string;
+  name: string;
+  createdAt: number;
+  fromHistory?: boolean;
+}
+
 export interface RecoveryState {
   timerState: TimerState;
   savedAt: number; // unix ms
@@ -173,6 +186,10 @@ export const IPC = {
   HISTORY_CLEAR: 'history:clear',
   HISTORY_EXPORT_CSV: 'history:export-csv',
 
+  // Tasks
+  TASKS_LIST: 'tasks:list',
+  TASKS_CREATE: 'tasks:create',
+
   // Analytics
   ANALYTICS_GET: 'analytics:get',
   ANALYTICS_DAILY: 'analytics:daily',
@@ -182,6 +199,8 @@ export const IPC = {
   WIDGET_SHOW: 'widget:show',
   WIDGET_HIDE: 'widget:hide',
   WIDGET_SET_COMPACT: 'widget:set-compact',
+  WIDGET_GET_COMPACT: 'widget:get-compact',
+  WIDGET_SYNC_STATE: 'widget:sync-state',
   WIDGET_SET_POSITION: 'widget:set-position',
   WIDGET_GET_POSITION: 'widget:get-position',
   WIDGET_DRAG_START: 'widget:drag-start',

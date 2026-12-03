@@ -37,6 +37,10 @@ interface AudioState {
   isPlayingBreakPreview: boolean;
   previewingBreakTrackId: string | null;
   breakVolume: number;
+  breakShuffleQueue: string[];
+  breakShufflePoolKey: string;
+  breakShuffleSessionId: string | null;
+  lastBreakTrackId: string | null;
 
   // Actions
   loadLibrary: () => Promise<void>;
@@ -62,7 +66,9 @@ interface AudioState {
   applyLiveBreakVolume: (volume: number) => void;
   setBreakAudioMode: (mode: AudioPlaybackMode) => Promise<void>;
   playBreakTrack: (trackId: string, explicitPosition?: number) => Promise<boolean>;
+  startBreakSessionPlayback: (sessionId: string | null) => Promise<boolean>;
   playNextBreakTrack: () => Promise<boolean>;
+  reconcileBreakPool: (forceInitShuffle?: boolean) => void;
 
   // Session background music methods
   playTrack: (trackId: string, explicitPosition?: number) => Promise<boolean>;
@@ -137,6 +143,52 @@ export function getNextTrackId(
     default:
       return tracks[0].id;
   }
+}
+
+/**
+ * Resolves the effective break track pool based on user's multi-track selection.
+ * Falls back to all discovered break tracks when no specific tracks are selected
+ * or when all previously selected tracks are missing.
+ */
+export function getEffectiveBreakPool(
+  breakTracks: AudioTrack[],
+  selectedIds: string[] = []
+): AudioTrack[] {
+  if (!breakTracks || breakTracks.length === 0) return [];
+  if (!selectedIds || selectedIds.length === 0) return breakTracks;
+  const filtered = breakTracks.filter(t => selectedIds.includes(t.id));
+  return filtered.length > 0 ? filtered : breakTracks;
+}
+
+/**
+ * Computes an order-independent key representing the active track pool IDs.
+ */
+export function computeBreakPoolKey(trackIds: string[]): string {
+  if (!trackIds || trackIds.length === 0) return '';
+  return [...trackIds].sort().join('|');
+}
+
+/**
+ * Performs an unbiased Fisher-Yates shuffle on track IDs, optionally avoiding
+ * starting with a specified track ID when more than one track exists.
+ */
+export function shuffleTrackIds(trackIds: string[], avoidFirstId?: string | null): string[] {
+  if (!trackIds || trackIds.length <= 1) {
+    return trackIds ? [...trackIds] : [];
+  }
+
+  const shuffled = [...trackIds];
+  for (let i = shuffled.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [shuffled[i], shuffled[j]] = [shuffled[j], shuffled[i]];
+  }
+
+  if (avoidFirstId && shuffled[0] === avoidFirstId) {
+    const swapIndex = 1 + Math.floor(Math.random() * (shuffled.length - 1));
+    [shuffled[0], shuffled[swapIndex]] = [shuffled[swapIndex], shuffled[0]];
+  }
+
+  return shuffled;
 }
 
 /**
@@ -501,6 +553,10 @@ export const useAudioStore = create<AudioState>()((set, get) => ({
   isPlayingBreakPreview: false,
   previewingBreakTrackId: null,
   breakVolume: 0.5,
+  breakShuffleQueue: [],
+  breakShufflePoolKey: '',
+  breakShuffleSessionId: null,
+  lastBreakTrackId: null,
 
   // Library management
   loadLibrary: async () => {
@@ -580,6 +636,7 @@ export const useAudioStore = create<AudioState>()((set, get) => ({
         selectedBreakTrackIds: settings.breakAudioTrackIds || [],
         loadingBreakLibrary: false,
       });
+      get().reconcileBreakPool();
       return tracks || [];
     } catch (err) {
       console.warn('Failed to refresh break audio library:', err);
@@ -943,6 +1000,7 @@ export const useAudioStore = create<AudioState>()((set, get) => ({
       activeSource: ok ? 'tracks' : null,
       currentSessionAudioType: ok ? 'break' : null,
       currentPlaybackTrackId: ok ? trackId : get().currentPlaybackTrackId,
+      lastBreakTrackId: ok ? trackId : get().lastBreakTrackId,
       isManuallyPaused: false,
     });
     return ok;
@@ -972,31 +1030,23 @@ export const useAudioStore = create<AudioState>()((set, get) => ({
         return false;
       }
 
-      const selectedIds = settings.breakAudioTrackIds || [];
-      const pool = selectedIds.length > 0
-        ? breakTracks.filter(t => selectedIds.includes(t.id))
-        : breakTracks;
-      const effectivePool = pool.length > 0 ? pool : breakTracks;
+      const effectivePool = getEffectiveBreakPool(breakTracks, settings.breakAudioTrackIds || []);
 
       if (!effectivePool || effectivePool.length === 0) {
         get().stopPlayback();
         return false;
       }
 
+      const activeId = currentPlaybackTrackId || localPlayer.getCurrentTrackId();
+      const activeStillValid = Boolean(activeId && effectivePool.some(t => t.id === activeId));
+
       let ok = false;
-      if (currentSessionAudioType === 'break') {
+      if (currentSessionAudioType === 'break' && activeStillValid) {
         ok = await localPlayer.resume();
       }
 
       if (!ok) {
-        const targetId =
-          currentPlaybackTrackId ||
-          localPlayer.getCurrentTrackId() ||
-          settings.breakAudioTrackId ||
-          (effectivePool[0]?.id ?? null);
-        if (targetId && effectivePool.some(t => t.id === targetId)) {
-          ok = await get().playBreakTrack(targetId);
-        }
+        ok = await get().startBreakSessionPlayback(timerState.sessionId);
       } else {
         set({
           isPlaying: true,
@@ -1084,21 +1134,198 @@ export const useAudioStore = create<AudioState>()((set, get) => ({
     return await get().playTrack(nextId, 0);
   },
 
+  startBreakSessionPlayback: async (sessionId: string | null) => {
+    const state = get();
+    const settings = useSettingsStore.getState().settings;
+    const timerState = useTimerStore.getState().timerState;
+    const isBreak = timerState.sessionType === 'short-break' || timerState.sessionType === 'long-break';
+
+    if (!settings.breakAudioEnabled || !isBreak || timerState.status !== 'running') {
+      get().stopPlayback();
+      return false;
+    }
+
+    const effectivePool = getEffectiveBreakPool(state.breakTracks, settings.breakAudioTrackIds || []);
+    if (effectivePool.length === 0) {
+      get().stopPlayback();
+      return false;
+    }
+
+    const mode = settings.breakAudioMode || 'sequential';
+    if (mode === 'shuffle') {
+      const poolIds = effectivePool.map(t => t.id);
+      const poolKey = computeBreakPoolKey(poolIds);
+
+      if (effectivePool.length === 1) {
+        const onlyId = poolIds[0];
+        set({
+          breakShuffleQueue: [],
+          breakShufflePoolKey: poolKey,
+          breakShuffleSessionId: sessionId,
+        });
+        return await get().playBreakTrack(onlyId);
+      }
+
+      const avoidId = state.lastBreakTrackId || localPlayer.getCurrentTrackId();
+      const freshQueue = shuffleTrackIds(poolIds, avoidId);
+      const firstId = freshQueue[0];
+      set({
+        breakShuffleQueue: freshQueue.slice(1),
+        breakShufflePoolKey: poolKey,
+        breakShuffleSessionId: sessionId,
+      });
+      return await get().playBreakTrack(firstId, 0);
+    }
+
+    // Sequential or Single mode: preserve existing preferred-track behavior
+    let targetTrackId: string | null = settings.breakAudioTrackId;
+    if (!targetTrackId || !effectivePool.some(t => t.id === targetTrackId)) {
+      targetTrackId = effectivePool[0].id;
+    }
+    return await get().playBreakTrack(targetTrackId);
+  },
+
   playNextBreakTrack: async () => {
     const state = get();
     const settings = useSettingsStore.getState().settings;
+    const timerState = useTimerStore.getState().timerState;
+    const isBreak = timerState.sessionType === 'short-break' || timerState.sessionType === 'long-break';
+
+    if (!settings.breakAudioEnabled || !isBreak || timerState.status !== 'running') {
+      get().stopPlayback();
+      return false;
+    }
+
     const mode = settings.breakAudioMode || 'sequential';
-    const selectedIds = settings.breakAudioTrackIds || [];
-    const pool = selectedIds.length > 0
-      ? state.breakTracks.filter(t => selectedIds.includes(t.id))
-      : state.breakTracks;
-    const effectivePool = pool.length > 0 ? pool : state.breakTracks;
+    const effectivePool = getEffectiveBreakPool(state.breakTracks, settings.breakAudioTrackIds || []);
+    if (effectivePool.length === 0) {
+      get().stopPlayback();
+      return false;
+    }
+
+    if (mode === 'shuffle') {
+      const poolIds = effectivePool.map(t => t.id);
+      const poolKey = computeBreakPoolKey(poolIds);
+
+      if (effectivePool.length === 1) {
+        const onlyId = poolIds[0];
+        set({
+          breakShuffleQueue: [],
+          breakShufflePoolKey: poolKey,
+          breakShuffleSessionId: timerState.sessionId,
+        });
+        return await get().playBreakTrack(onlyId, 0);
+      }
+
+      const currentId = localPlayer.getCurrentTrackId() || state.currentPlaybackTrackId || state.lastBreakTrackId;
+      let remaining: string[];
+
+      if (poolKey !== state.breakShufflePoolKey || state.breakShuffleSessionId !== timerState.sessionId) {
+        remaining = shuffleTrackIds(poolIds, currentId);
+      } else {
+        remaining = state.breakShuffleQueue.filter(id => poolIds.includes(id) && id !== currentId);
+        if (remaining.length === 0) {
+          remaining = shuffleTrackIds(poolIds, currentId);
+        }
+      }
+
+      const nextId = remaining[0];
+      set({
+        breakShuffleQueue: remaining.slice(1),
+        breakShufflePoolKey: poolKey,
+        breakShuffleSessionId: timerState.sessionId,
+      });
+      return await get().playBreakTrack(nextId, 0);
+    }
+
     const nextId = getNextTrackId(localPlayer.getCurrentTrackId(), mode, effectivePool);
     if (!nextId) {
       get().stopPlayback();
       return false;
     }
     return await get().playBreakTrack(nextId, 0);
+  },
+
+  reconcileBreakPool: (forceInitShuffle = false) => {
+    const state = get();
+    const settings = useSettingsStore.getState().settings;
+    const timerState = useTimerStore.getState().timerState;
+    const isBreak = timerState.sessionType === 'short-break' || timerState.sessionType === 'long-break';
+    const effectivePool = getEffectiveBreakPool(state.breakTracks, settings.breakAudioTrackIds || []);
+    const poolIds = effectivePool.map(t => t.id);
+    const poolKey = computeBreakPoolKey(poolIds);
+    const mode = settings.breakAudioMode || 'sequential';
+
+    const activeTrackId = state.currentPlaybackTrackId || localPlayer.getCurrentTrackId();
+    const isBreakAudioState = state.currentSessionAudioType === 'break' && !state.isPlayingBreakPreview;
+    const activeTrackRemoved = Boolean(isBreakAudioState && (!activeTrackId || !poolIds.includes(activeTrackId)));
+
+    if (poolIds.length === 0) {
+      set({
+        breakShuffleQueue: [],
+        breakShufflePoolKey: '',
+      });
+      if (isBreakAudioState) {
+        get().stopPlayback();
+      }
+      return;
+    }
+
+    if (mode === 'shuffle') {
+      const poolChanged = poolKey !== state.breakShufflePoolKey;
+      if (poolChanged || forceInitShuffle) {
+        if (poolIds.length === 1) {
+          set({
+            breakShuffleQueue: [],
+            breakShufflePoolKey: poolKey,
+            breakShuffleSessionId: timerState.sessionId,
+          });
+        } else {
+          // Preserve unplayed tracks still in the pool and merge newly added tracks in shuffled order
+          const previousPoolSet = new Set(
+            state.breakShufflePoolKey ? state.breakShufflePoolKey.split('|').filter(Boolean) : []
+          );
+          const preservedUnplayed = state.breakShuffleQueue.filter(
+            id => poolIds.includes(id) && id !== activeTrackId
+          );
+          const newlyAdded = poolIds.filter(
+            id => !previousPoolSet.has(id) && id !== activeTrackId && !preservedUnplayed.includes(id)
+          );
+          const candidatePool =
+            forceInitShuffle || preservedUnplayed.length === 0
+              ? poolIds.filter(id => id !== activeTrackId)
+              : [...preservedUnplayed, ...newlyAdded];
+
+          const rebuiltQueue = shuffleTrackIds(
+            candidatePool.length > 0 ? candidatePool : poolIds,
+            activeTrackId
+          );
+
+          set({
+            breakShuffleQueue: rebuiltQueue,
+            breakShufflePoolKey: poolKey,
+            breakShuffleSessionId: timerState.sessionId,
+          });
+        }
+      }
+    } else if (poolKey !== state.breakShufflePoolKey) {
+      set({
+        breakShuffleQueue: [],
+        breakShufflePoolKey: poolKey,
+      });
+    }
+
+    // Handle active track removal cleanly
+    if (activeTrackRemoved) {
+      if (activeTrackId) {
+        localPlayer.clearSavedPosition(activeTrackId);
+      }
+      if (isBreak && timerState.status === 'running' && settings.breakAudioEnabled && state.isPlaying) {
+        void get().playNextBreakTrack();
+      } else {
+        get().stopPlayback();
+      }
+    }
   },
 
   playAlert: () => {
@@ -1155,7 +1382,7 @@ localPlayer.setEndedCallback(() => {
 
       const mode = settings.breakAudioMode || 'sequential';
       if (mode === 'single') {
-        const pool = state.breakTracks;
+        const pool = getEffectiveBreakPool(state.breakTracks, settings.breakAudioTrackIds || []);
         const trackExists = current && pool.some(t => t.id === current);
         const trackToPlay = trackExists ? current : (pool[0]?.id || null);
         if (trackToPlay) {
@@ -1166,7 +1393,7 @@ localPlayer.setEndedCallback(() => {
             }
           });
         } else {
-          useAudioStore.setState({ isPlaying: false });
+          useAudioStore.getState().stopPlayback();
         }
       } else {
         useAudioStore.getState().playNextBreakTrack();

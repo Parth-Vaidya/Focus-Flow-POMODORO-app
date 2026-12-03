@@ -1,4 +1,4 @@
-import React, { useEffect, useState, useRef } from 'react';
+import React, { useEffect, useState, useRef, useCallback } from 'react';
 import { Play, Pause, SkipForward, RotateCcw, EyeOff, ChevronUp, GripVertical, Music, Info } from 'lucide-react';
 import { TimerState, AppSettings } from '../../shared/types';
 import { DEFAULT_SETTINGS } from '../../shared/constants';
@@ -35,16 +35,52 @@ export default function FloatingWidget() {
   const loadSettings = useSettingsStore(s => s.load);
   const settings = useSettingsStore(s => s.settings);
 
+  const resetTransientInteraction = useCallback(() => {
+    setIsHovered(false);
+    pointerDownPosRef.current = null;
+    isDraggingRef.current = false;
+    suppressClickRef.current = false;
+    if (rafIdRef.current !== null) {
+      cancelAnimationFrame(rafIdRef.current);
+      rafIdRef.current = null;
+    }
+  }, []);
+
   useEffect(() => {
+    let mounted = true;
     loadSettings();
 
+    const syncCompactFromMain = () => {
+      window.focusFlow?.widget?.getCompact?.().then((compact: boolean) => {
+        if (mounted && typeof compact === 'boolean') {
+          setIsCompact(compact);
+          resetTransientInteraction();
+        }
+      }).catch(() => {});
+    };
+
+    syncCompactFromMain();
+
     const onFocus = () => loadSettings();
+    const onBlur = () => resetTransientInteraction();
+    const onDocumentMouseLeave = () => setIsHovered(false);
+    const onVisibilityChange = () => {
+      if (document.visibilityState !== 'visible') {
+        resetTransientInteraction();
+      } else {
+        syncCompactFromMain();
+      }
+    };
+
     window.addEventListener('focus', onFocus);
+    window.addEventListener('blur', onBlur);
+    document.documentElement.addEventListener('mouseleave', onDocumentMouseLeave);
+    document.addEventListener('visibilitychange', onVisibilityChange);
 
     // Initial timer state
     window.focusFlow?.timer?.getState().then((stateJson: string) => {
       try {
-        if (stateJson) setTimerState(JSON.parse(stateJson));
+        if (mounted && stateJson) setTimerState(JSON.parse(stateJson));
       } catch {}
     });
 
@@ -54,27 +90,56 @@ export default function FloatingWidget() {
         const state: TimerState = JSON.parse(stateJson);
         setTimerState(state);
         if (state.status === 'idle') {
+          resetTransientInteraction();
           setIsCompact(false);
         }
       } catch {}
     };
 
-    window.focusFlow?.timer?.onStateUpdate(onUpdate);
+    const unsubTimer = window.focusFlow?.timer?.onStateUpdate(onUpdate);
+    const unsubSync = window.focusFlow?.widget?.onSyncState?.((payload) => {
+      if (!mounted) return;
+      const nextCompact = Boolean(payload.isCompact);
+      if (payload.resetTransient) {
+        resetTransientInteraction();
+      }
+      setIsCompact(nextCompact);
+      if (!nextCompact && typeof payload.isHovered === 'boolean') {
+        setIsHovered(payload.isHovered);
+      }
+    });
+
     return () => {
+      mounted = false;
       window.removeEventListener('focus', onFocus);
-      window.focusFlow?.timer?.offStateUpdate(onUpdate);
+      window.removeEventListener('blur', onBlur);
+      document.documentElement.removeEventListener('mouseleave', onDocumentMouseLeave);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+      if (typeof unsubTimer === 'function') {
+        unsubTimer();
+      } else {
+        window.focusFlow?.timer?.offStateUpdate(onUpdate);
+      }
+      unsubSync?.();
     };
-  }, [loadSettings]);
+  }, [loadSettings, resetTransientInteraction]);
 
   const handleCompact = (e?: React.MouseEvent) => {
     e?.stopPropagation();
+    resetTransientInteraction();
     setIsCompact(true);
-    window.focusFlow?.widget?.setCompact(true);
+    void window.focusFlow?.widget?.setCompact(true);
   };
 
-  const handleExpand = () => {
+  const handleExpand = async () => {
+    resetTransientInteraction();
     setIsCompact(false);
-    window.focusFlow?.widget?.setCompact(false);
+    try {
+      const res = await window.focusFlow?.widget?.setCompact(false);
+      if (res && typeof res.isHovered === 'boolean') {
+        setIsHovered(res.isHovered);
+      }
+    } catch {}
   };
 
   const handleOpenMain = () => {
@@ -85,7 +150,7 @@ export default function FloatingWidget() {
   };
 
   // Factory to create pointer drag & click discrimination handlers
-  const createDragHandlers = (onClickAction: () => void) => ({
+  const createDragHandlers = (onClickAction: () => void | Promise<void>) => ({
     onPointerDown: (e: React.PointerEvent) => {
       if (e.button !== 0) return;
       const target = e.target as HTMLElement;
@@ -153,7 +218,7 @@ export default function FloatingWidget() {
         }, 120);
       } else {
         suppressClickRef.current = true;
-        onClickAction();
+        void onClickAction();
         setTimeout(() => {
           suppressClickRef.current = false;
         }, 120);
@@ -252,9 +317,17 @@ export default function FloatingWidget() {
           'bg-card/95 backdrop-blur-md border border-border/80 shadow-2xl',
           'flex flex-col justify-between overflow-hidden relative transition-colors duration-200'
         )}
-        onMouseEnter={() => setIsHovered(true)}
-        onMouseLeave={() => setIsHovered(false)}
         {...fullWidgetDragHandlers}
+        onMouseEnter={() => {
+          if (!isCompact) setIsHovered(true);
+        }}
+        onPointerMove={(e) => {
+          fullWidgetDragHandlers.onPointerMove(e);
+          if (!isCompact && !isDraggingRef.current && !isHovered) {
+            setIsHovered(true);
+          }
+        }}
+        onMouseLeave={() => setIsHovered(false)}
         title="Drag to move, click to reopen session"
       >
         {/* Top bar: Type + Task */}

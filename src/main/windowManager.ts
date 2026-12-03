@@ -2,8 +2,9 @@ import { BrowserWindow, screen, app, Rectangle } from 'electron';
 import path from 'path';
 import { TimerEngine } from '../core/timer/timerEngine';
 import { PreferencesStore } from '../core/persistence/preferences';
-import { TimerState, WidgetPosition, IPC, AppSettings, ThemeDefinition } from '../shared/types';
+import { TimerState, WidgetPosition, WidgetSyncPayload, IPC, AppSettings, ThemeDefinition } from '../shared/types';
 import { WIDGET_WIDTH, WIDGET_HEIGHT, COMPACT_WIDGET_WIDTH, COMPACT_WIDGET_HEIGHT, WIDGET_MARGIN } from '../shared/constants';
+import { getFocusFlowIcon } from './appIcon';
 
 const isDev = process.env.NODE_ENV === 'development';
 const RENDERER_URL = 'http://localhost:5173';
@@ -21,6 +22,7 @@ export class WindowManager {
   private dragStartOffset: { x: number; y: number } | null = null;
   private dragWorkArea: Rectangle | null = null;
   private mainWindowPromise: Promise<BrowserWindow> | null = null;
+  private wakeSyncTimer: NodeJS.Timeout | null = null;
 
   constructor({ timerEngine, prefs }: { timerEngine: TimerEngine; prefs: PreferencesStore }) {
     this.timerEngine = timerEngine;
@@ -29,6 +31,39 @@ export class WindowManager {
 
   setQuitting(val: boolean): void {
     this.isQuitting = val;
+    if (val && this.wakeSyncTimer) {
+      clearTimeout(this.wakeSyncTimer);
+      this.wakeSyncTimer = null;
+    }
+  }
+
+  getWidgetCompact(): boolean {
+    return this.isWidgetCompact;
+  }
+
+  isCursorInsideWidget(): boolean {
+    if (!this.widgetWindow || this.widgetWindow.isDestroyed() || !this.widgetWindow.isVisible()) {
+      return false;
+    }
+    const cursor = screen.getCursorScreenPoint();
+    const bounds = this.widgetWindow.getBounds();
+    return (
+      cursor.x >= bounds.x &&
+      cursor.x < bounds.x + bounds.width &&
+      cursor.y >= bounds.y &&
+      cursor.y < bounds.y + bounds.height
+    );
+  }
+
+  private sendWidgetSyncState(resetTransient = false, isHovered?: boolean): void {
+    if (this.widgetWindow && !this.widgetWindow.isDestroyed() && !this.widgetWindow.webContents.isDestroyed()) {
+      const payload: WidgetSyncPayload = {
+        isCompact: this.isWidgetCompact,
+        resetTransient,
+        ...(typeof isHovered === 'boolean' ? { isHovered } : {}),
+      };
+      this.widgetWindow.webContents.send(IPC.WIDGET_SYNC_STATE, payload);
+    }
   }
 
   async createMainWindow(): Promise<BrowserWindow> {
@@ -63,6 +98,7 @@ export class WindowManager {
         const x = Math.round(workArea.x + (workArea.width - width) / 2);
         const y = Math.round(workArea.y + (workArea.height - height) / 2);
 
+        const appIcon = getFocusFlowIcon();
         this.mainWindow = new BrowserWindow({
           width,
           height,
@@ -73,6 +109,7 @@ export class WindowManager {
           center: true,
           show: false,
           backgroundColor: '#0f0f14',
+          ...(!appIcon.isEmpty() ? { icon: appIcon } : {}),
           titleBarStyle: process.platform === 'darwin' ? 'hiddenInset' : 'default',
           webPreferences: {
             preload: path.join(__dirname, '../preload/index.js'),
@@ -152,10 +189,12 @@ export class WindowManager {
     }
 
     const pos = this.getWidgetPosition();
+    const initialWidth = this.isWidgetCompact ? COMPACT_WIDGET_WIDTH : WIDGET_WIDTH;
+    const initialHeight = this.isWidgetCompact ? COMPACT_WIDGET_HEIGHT : WIDGET_HEIGHT;
 
     this.widgetWindow = new BrowserWindow({
-      width: WIDGET_WIDTH,
-      height: WIDGET_HEIGHT,
+      width: initialWidth,
+      height: initialHeight,
       x: pos.x,
       y: pos.y,
       frame: false,
@@ -186,6 +225,21 @@ export class WindowManager {
 
     this.widgetWindow.webContents.on('did-fail-load', (_e, code, desc, url) => {
       console.error(`Widget window failed to load ${url}: [${code}] ${desc}`);
+    });
+
+    this.widgetWindow.webContents.on('did-finish-load', () => {
+      this.sendWidgetSyncState(true);
+      if (this.widgetWindow && !this.widgetWindow.isDestroyed() && !this.widgetWindow.webContents.isDestroyed()) {
+        this.widgetWindow.webContents.send(IPC.TIMER_STATE_UPDATE, JSON.stringify(this.timerEngine.getState()));
+      }
+    });
+
+    this.widgetWindow.webContents.on('render-process-gone', (_e, details) => {
+      if (this.isQuitting || details.reason === 'clean-exit') return;
+      console.warn(`Widget renderer exited unexpectedly (${details.reason}), reloading...`);
+      if (this.widgetWindow && !this.widgetWindow.isDestroyed()) {
+        this.widgetWindow.webContents.reload();
+      }
     });
 
     this.widgetWindow.on('moved', () => {
@@ -238,17 +292,22 @@ export class WindowManager {
     return 'bottom';
   }
 
-  setWidgetCompact(compact: boolean): void {
-    if (!this.widgetWindow || this.widgetWindow.isDestroyed()) return;
-    if (this.isWidgetCompact === compact) return;
-
+  setWidgetCompact(compact: boolean): { ok: boolean; isCompact: boolean; isHovered: boolean } {
     this.isWidgetCompact = compact;
-    const [currentX, currentY] = this.widgetWindow.getPosition();
-    const currentWidth = compact ? WIDGET_WIDTH : COMPACT_WIDGET_WIDTH;
-    const currentHeight = compact ? WIDGET_HEIGHT : COMPACT_WIDGET_HEIGHT;
+    if (!this.widgetWindow || this.widgetWindow.isDestroyed()) {
+      return { ok: true, isCompact: compact, isHovered: false };
+    }
 
     const targetWidth = compact ? COMPACT_WIDGET_WIDTH : WIDGET_WIDTH;
     const targetHeight = compact ? COMPACT_WIDGET_HEIGHT : WIDGET_HEIGHT;
+    const [currentX, currentY] = this.widgetWindow.getPosition();
+    const [currentWidth, currentHeight] = this.widgetWindow.getSize();
+
+    if (currentWidth === targetWidth && currentHeight === targetHeight) {
+      const hovered = !compact && this.isCursorInsideWidget();
+      this.sendWidgetSyncState(true, hovered);
+      return { ok: true, isCompact: compact, isHovered: hovered };
+    }
 
     const display = screen.getDisplayMatching({
       x: currentX,
@@ -283,7 +342,10 @@ export class WindowManager {
       width: Math.round(targetWidth),
       height: Math.round(targetHeight),
     });
-    this.widgetWindow.setAlwaysOnTop(true, 'screen-saver');
+    this.applyWidgetAlwaysOnTop();
+
+    const hovered = !compact && this.isCursorInsideWidget();
+    this.sendWidgetSyncState(true, hovered);
 
     const edge = this.calculateNearestEdge(newX, newY, targetWidth, targetHeight);
     this.prefs.set('widgetPosition', { x: newX, y: newY, edge });
@@ -291,6 +353,78 @@ export class WindowManager {
     setTimeout(() => {
       this.isProgrammaticMove = false;
     }, 150);
+
+    return { ok: true, isCompact: compact, isHovered: hovered };
+  }
+
+  handleSystemSuspend(): void {
+    this.dragStartOffset = null;
+    this.dragWorkArea = null;
+    this.isProgrammaticMove = false;
+    this.sendWidgetSyncState(true, false);
+  }
+
+  handleSystemResume(): void {
+    this.dragStartOffset = null;
+    this.dragWorkArea = null;
+    this.isProgrammaticMove = false;
+    this.reconcileWidgetAfterWake();
+
+    if (this.wakeSyncTimer) {
+      clearTimeout(this.wakeSyncTimer);
+    }
+    this.wakeSyncTimer = setTimeout(() => {
+      this.wakeSyncTimer = null;
+      this.reconcileWidgetAfterWake();
+    }, 350);
+  }
+
+  reconcileWidgetAfterWake(): void {
+    if (this.isQuitting) return;
+
+    const state = this.timerEngine.getState();
+    this.syncWidgetWithTimerState(state);
+
+    if (this.widgetWindow && !this.widgetWindow.isDestroyed()) {
+      const targetWidth = this.isWidgetCompact ? COMPACT_WIDGET_WIDTH : WIDGET_WIDTH;
+      const targetHeight = this.isWidgetCompact ? COMPACT_WIDGET_HEIGHT : WIDGET_HEIGHT;
+      const [curX, curY] = this.widgetWindow.getPosition();
+      const [curW, curH] = this.widgetWindow.getSize();
+
+      const display = screen.getDisplayMatching({
+        x: curX,
+        y: curY,
+        width: Math.max(curW, 1),
+        height: Math.max(curH, 1),
+      }) || screen.getPrimaryDisplay();
+      const { workArea } = display;
+
+      const clampedX = Math.round(
+        Math.max(workArea.x + WIDGET_MARGIN, Math.min(curX, workArea.x + workArea.width - targetWidth - WIDGET_MARGIN))
+      );
+      const clampedY = Math.round(
+        Math.max(workArea.y + WIDGET_MARGIN, Math.min(curY, workArea.y + workArea.height - targetHeight - WIDGET_MARGIN))
+      );
+
+      if (curX !== clampedX || curY !== clampedY || curW !== targetWidth || curH !== targetHeight) {
+        this.isProgrammaticMove = true;
+        this.widgetWindow.setBounds({
+          x: clampedX,
+          y: clampedY,
+          width: Math.round(targetWidth),
+          height: Math.round(targetHeight),
+        });
+        setTimeout(() => {
+          this.isProgrammaticMove = false;
+        }, 150);
+      }
+
+      this.applyWidgetAlwaysOnTop();
+      this.sendWidgetSyncState(true, false);
+      if (!this.widgetWindow.webContents.isDestroyed()) {
+        this.widgetWindow.webContents.send(IPC.TIMER_STATE_UPDATE, JSON.stringify(state));
+      }
+    }
   }
 
   handleDragStart(screenX: number, screenY: number): void {
@@ -525,6 +659,7 @@ export class WindowManager {
   showWidget(): void {
     this.prefs.set('widgetVisible', true);
     this.isWidgetDismissed = false;
+    this.broadcastSettings(this.prefs.getAll());
     const state = this.timerEngine.getState();
     if (state.status === 'running' || state.status === 'paused') {
       if (!this.widgetWindow || this.widgetWindow.isDestroyed()) {
@@ -532,6 +667,7 @@ export class WindowManager {
       } else {
         this.widgetWindow.show();
         this.applyWidgetAlwaysOnTop();
+        this.sendWidgetSyncState(true, false);
       }
     }
   }
@@ -598,9 +734,22 @@ export class WindowManager {
       height: Math.round(targetHeight),
     });
     this.applyWidgetAlwaysOnTop();
+    this.sendWidgetSyncState(false, !this.isWidgetCompact && this.isCursorInsideWidget());
     setTimeout(() => {
       this.isProgrammaticMove = false;
     }, 150);
+  }
+
+  destroyAllWindows(): void {
+    this.setQuitting(true);
+    if (this.widgetWindow && !this.widgetWindow.isDestroyed()) {
+      this.widgetWindow.destroy();
+    }
+    this.widgetWindow = null;
+    if (this.mainWindow && !this.mainWindow.isDestroyed()) {
+      this.mainWindow.destroy();
+    }
+    this.mainWindow = null;
   }
 
   setWidgetAlwaysOnTop(value: boolean): void {

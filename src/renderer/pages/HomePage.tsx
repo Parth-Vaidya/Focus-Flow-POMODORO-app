@@ -7,11 +7,18 @@ import { useAudioStore } from '../stores/audioStore';
 import { Button } from '../components/ui/button';
 import { Input } from '../components/ui/input';
 import { Progress } from '../components/ui/progress';
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '../components/ui/select';
 import { cn, formatDurationHuman, formatMs } from '../lib/utils';
+import { TaskItem } from '../../shared/types';
+import { validateNewTaskName } from '../../shared/taskName';
 
 export default function HomePage() {
   const navigate = useNavigate();
   const [taskName, setTaskName] = useState('');
+  const [existingTasks, setExistingTasks] = useState<TaskItem[]>([]);
+  const [selectedExistingTask, setSelectedExistingTask] = useState<string>('');
+  const [taskError, setTaskError] = useState<string | null>(null);
+  const [matchedExistingTask, setMatchedExistingTask] = useState<string | null>(null);
   const [todayStats, setTodayStats] = useState<{ totalFocusMs: number; completedSessions: number } | null>(null);
   const [showAudioHint, setShowAudioHint] = useState(false);
   const [isSetupExpanded, setIsSetupExpanded] = useState<boolean>(() => {
@@ -41,7 +48,56 @@ export default function HomePage() {
     window.focusFlow.analytics.getDaily().then((stats: any) => {
       setTodayStats(stats);
     }).catch(() => {});
+
+    window.focusFlow.tasks?.list().then((tasks) => {
+      setExistingTasks(tasks || []);
+    }).catch(() => {});
   }, []);
+
+  const refreshTasks = async () => {
+    try {
+      const tasks = await window.focusFlow.tasks.list();
+      setExistingTasks(tasks || []);
+    } catch {}
+  };
+
+  const handleSelectExistingTask = (value: string) => {
+    if (value === '__none__') {
+      setSelectedExistingTask('');
+    } else {
+      setSelectedExistingTask(value);
+      setTaskName('');
+      setTaskError(null);
+      setMatchedExistingTask(null);
+    }
+  };
+
+  const handleCreateTask = async () => {
+    const validation = validateNewTaskName(taskName, existingTasks.map(t => t.name));
+    if (!validation.valid) {
+      setTaskError(validation.error || 'Task name cannot be empty.');
+      setMatchedExistingTask(validation.matchedExisting || null);
+      return;
+    }
+
+    try {
+      const res = await window.focusFlow.tasks.create(validation.displayName);
+      if (!res.ok) {
+        setTaskError(res.error || 'This task already exists.');
+        setMatchedExistingTask(res.matchedExisting || null);
+        return;
+      }
+      await refreshTasks();
+      if (res.task) {
+        setSelectedExistingTask(res.task.name);
+      }
+      setTaskName('');
+      setTaskError(null);
+      setMatchedExistingTask(null);
+    } catch {
+      setTaskError('Failed to save task.');
+    }
+  };
 
   const handleDismissHint = () => {
     try {
@@ -61,12 +117,40 @@ export default function HomePage() {
   };
 
   const handleStart = async () => {
-    await start(taskName.trim());
+    if (isActive) return;
+    if (taskName.length > 0) {
+      const validation = validateNewTaskName(taskName, existingTasks.map(t => t.name));
+      if (!validation.valid) {
+        setTaskError(validation.error || 'Task name cannot be empty.');
+        setMatchedExistingTask(validation.matchedExisting || null);
+        return;
+      }
+      const res = await window.focusFlow.tasks.create(validation.displayName);
+      if (!res.ok) {
+        setTaskError(res.error || 'This task already exists.');
+        setMatchedExistingTask(res.matchedExisting || null);
+        return;
+      }
+      const createdName = res.task?.name || validation.displayName;
+      await refreshTasks();
+      setTaskName('');
+      setSelectedExistingTask(createdName);
+      setTaskError(null);
+      setMatchedExistingTask(null);
+      await start(createdName);
+      navigate('/session');
+      return;
+    }
+
+    await start(selectedExistingTask || '');
     navigate('/session');
   };
 
   const handleKeyDown = (e: React.KeyboardEvent) => {
-    if (e.key === 'Enter') handleStart();
+    if (e.key === 'Enter') {
+      if (isActive) handleCreateTask();
+      else handleStart();
+    }
   };
 
   // Values in minutes and counts
@@ -214,15 +298,77 @@ export default function HomePage() {
             <label htmlFor="task-name" className="text-xs font-medium text-muted-foreground mb-1 block">
               Task name <span className="text-muted-foreground/60">(optional)</span>
             </label>
-            <Input
-              id="task-name"
-              value={taskName}
-              onChange={e => setTaskName(e.target.value)}
-              onKeyDown={handleKeyDown}
-              placeholder="What are you working on?"
-              maxLength={200}
-              className="h-9 text-sm"
-            />
+            {existingTasks.length > 0 && (
+              <div className="mb-2">
+                <Select
+                  value={selectedExistingTask || '__none__'}
+                  onValueChange={handleSelectExistingTask}
+                >
+                  <SelectTrigger className="h-9 text-sm" aria-label="Select existing task">
+                    <SelectValue placeholder="Choose an existing task..." />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="__none__">No saved task selected</SelectItem>
+                    {existingTasks.map(t => (
+                      <SelectItem key={t.id} value={t.name}>
+                        {t.name}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              </div>
+            )}
+            <div className="flex items-center gap-2">
+              <Input
+                id="task-name"
+                value={taskName}
+                onChange={e => {
+                  const val = e.target.value;
+                  setTaskName(val);
+                  if (val.length > 0 && selectedExistingTask) {
+                    setSelectedExistingTask('');
+                  }
+                  if (taskError) {
+                    setTaskError(null);
+                    setMatchedExistingTask(null);
+                  }
+                }}
+                onKeyDown={handleKeyDown}
+                placeholder={selectedExistingTask ? `Using: ${selectedExistingTask} (or type new task)` : 'What are you working on?'}
+                maxLength={200}
+                className="h-9 text-sm flex-1"
+              />
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={handleCreateTask}
+                className="h-9 px-3 shrink-0 cursor-pointer text-xs"
+                title="Save new task"
+              >
+                <Plus className="w-3.5 h-3.5 mr-1" />
+                Add
+              </Button>
+            </div>
+            {taskError && (
+              <div className="flex items-center justify-between gap-2 mt-1.5 text-xs text-destructive" role="alert">
+                <span>{taskError}</span>
+                {matchedExistingTask && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSelectedExistingTask(matchedExistingTask);
+                      setTaskName('');
+                      setTaskError(null);
+                      setMatchedExistingTask(null);
+                    }}
+                    className="text-primary hover:underline font-medium shrink-0 cursor-pointer"
+                  >
+                    Use &ldquo;{matchedExistingTask}&rdquo;
+                  </button>
+                )}
+              </div>
+            )}
           </div>
 
           <div className="flex items-center gap-2">

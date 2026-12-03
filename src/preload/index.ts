@@ -1,5 +1,5 @@
 import { contextBridge, ipcRenderer } from 'electron';
-import { IPC, AppSettings, WidgetPosition, SessionRecord, ThemeDefinition, AudioTrack } from '../shared/types';
+import { IPC, AppSettings, WidgetPosition, WidgetSyncPayload, SessionRecord, ThemeDefinition, AudioTrack, TaskItem } from '../shared/types';
 
 // Type for the timer state update listener
 type TimerStateListener = (stateJson: string) => void;
@@ -60,6 +60,13 @@ const focusFlowAPI = {
     exportCsv: () => ipcRenderer.invoke(IPC.HISTORY_EXPORT_CSV),
   },
 
+  // Tasks
+  tasks: {
+    list: (): Promise<TaskItem[]> => ipcRenderer.invoke(IPC.TASKS_LIST),
+    create: (name: string): Promise<{ ok: boolean; task?: TaskItem; matchedExisting?: string; error?: string }> =>
+      ipcRenderer.invoke(IPC.TASKS_CREATE, name),
+  },
+
   // Analytics
   analytics: {
     get: (days?: number) => ipcRenderer.invoke(IPC.ANALYTICS_GET, days),
@@ -71,7 +78,16 @@ const focusFlowAPI = {
   widget: {
     show: () => ipcRenderer.invoke(IPC.WIDGET_SHOW),
     hide: () => ipcRenderer.invoke(IPC.WIDGET_HIDE),
-    setCompact: (compact: boolean) => ipcRenderer.invoke(IPC.WIDGET_SET_COMPACT, compact),
+    setCompact: (compact: boolean): Promise<{ ok: boolean; isCompact: boolean; isHovered: boolean }> =>
+      ipcRenderer.invoke(IPC.WIDGET_SET_COMPACT, compact),
+    getCompact: (): Promise<boolean> => ipcRenderer.invoke(IPC.WIDGET_GET_COMPACT),
+    onSyncState: (cb: (payload: WidgetSyncPayload) => void) => {
+      const listener = (_event: Electron.IpcRendererEvent, payload: WidgetSyncPayload) => cb(payload);
+      ipcRenderer.on(IPC.WIDGET_SYNC_STATE, listener);
+      return () => {
+        ipcRenderer.removeListener(IPC.WIDGET_SYNC_STATE, listener);
+      };
+    },
     setPosition: (pos: WidgetPosition) => ipcRenderer.invoke(IPC.WIDGET_SET_POSITION, pos),
     getPosition: () => ipcRenderer.invoke(IPC.WIDGET_GET_POSITION),
     dragStart: (screenX: number, screenY: number) => ipcRenderer.send(IPC.WIDGET_DRAG_START, { screenX, screenY }),

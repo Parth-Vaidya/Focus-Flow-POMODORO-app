@@ -32,7 +32,8 @@ export function setupIpcHandlers({
   // ── Timer controls ──────────────────────────────────────────────────────────
   ipcMain.handle(IPC.TIMER_START, (_e, taskName: string) => {
     if (typeof taskName !== 'string') taskName = '';
-    timerEngine.start(taskName.trim().slice(0, 200));
+    const resolvedTaskName = db.resolveTaskNameForSession(taskName);
+    timerEngine.start(resolvedTaskName);
     return { ok: true };
   });
 
@@ -142,6 +143,18 @@ export function setupIpcHandlers({
     return { ok: true, path: result.filePath };
   });
 
+  // ── Tasks ───────────────────────────────────────────────────────────────────
+  ipcMain.handle(IPC.TASKS_LIST, () => {
+    return db.getTasks();
+  });
+
+  ipcMain.handle(IPC.TASKS_CREATE, (_e, name: string) => {
+    if (typeof name !== 'string') {
+      return { ok: false, error: 'Task name cannot be empty.' };
+    }
+    return db.createTask(name);
+  });
+
   // ── Analytics ────────────────────────────────────────────────────────────────
   ipcMain.handle(IPC.ANALYTICS_GET, (_e, days: number = 7) => {
     return db.getAnalytics(days);
@@ -168,8 +181,11 @@ export function setupIpcHandlers({
   });
 
   ipcMain.handle(IPC.WIDGET_SET_COMPACT, (_e, compact: boolean) => {
-    windowManager.setWidgetCompact(Boolean(compact));
-    return { ok: true };
+    return windowManager.setWidgetCompact(Boolean(compact));
+  });
+
+  ipcMain.handle(IPC.WIDGET_GET_COMPACT, () => {
+    return windowManager.getWidgetCompact();
   });
 
   ipcMain.handle(IPC.WIDGET_SET_POSITION, (_e, pos: WidgetPosition) => {

@@ -1,7 +1,7 @@
 import { useTimerStore } from './timerStore';
 import { useSettingsStore } from './settingsStore';
-import { useAudioStore } from './audioStore';
-import { TimerState, AppSettings, SessionType, BackgroundAudioSource } from '../../shared/types';
+import { useAudioStore, computeBreakPoolKey } from './audioStore';
+import { TimerState, AppSettings, SessionType, BackgroundAudioSource, AudioPlaybackMode } from '../../shared/types';
 
 /**
  * AudioLifecycleCoordinator
@@ -29,6 +29,8 @@ class AudioLifecycleCoordinator {
   private lastBreakAudioEnabled: boolean = false;
   private lastBreakAudioVolume: number = 0.5;
   private lastBreakAudioTrackId: string | null = null;
+  private lastBreakAudioTrackIdsKey: string = '';
+  private lastBreakAudioMode: AudioPlaybackMode = 'sequential';
 
   private operationGeneration = 0;
   private isInitialized = false;
@@ -55,6 +57,8 @@ class AudioLifecycleCoordinator {
     this.lastBreakAudioEnabled = initialSettings.breakAudioEnabled;
     this.lastBreakAudioVolume = initialSettings.breakAudioVolume ?? 0.5;
     this.lastBreakAudioTrackId = initialSettings.breakAudioTrackId;
+    this.lastBreakAudioTrackIdsKey = computeBreakPoolKey(initialSettings.breakAudioTrackIds || []);
+    this.lastBreakAudioMode = initialSettings.breakAudioMode || 'sequential';
 
     // Subscribe to timer state updates
     const unsubTimer = useTimerStore.subscribe((state) => {
@@ -303,19 +307,7 @@ class AudioLifecycleCoordinator {
       return; // No break tracks available, continue timer gracefully
     }
 
-    // Determine target track from pool
-    const selectedIds = currentSettings.breakAudioTrackIds || [];
-    const pool = selectedIds.length > 0
-      ? tracks.filter(t => selectedIds.includes(t.id))
-      : tracks;
-    const effectivePool = pool.length > 0 ? pool : tracks;
-
-    let targetTrackId: string | null = currentSettings.breakAudioTrackId;
-    if (!targetTrackId || !effectivePool.some(t => t.id === targetTrackId)) {
-      targetTrackId = effectivePool[0].id;
-    }
-
-    const ok = await audioStore.playBreakTrack(targetTrackId);
+    await audioStore.startBreakSessionPlayback(timerState.sessionId);
 
     if (generation !== this.operationGeneration) {
       audioStore.stopPlayback();
@@ -416,7 +408,19 @@ class AudioLifecycleCoordinator {
       }
     }
 
-    // 8. Focus audio source change (Soft White Noise <-> My Music)
+    // 8. Break playlist selection or playback mode change
+    const currentBreakTrackIdsKey = computeBreakPoolKey(settings.breakAudioTrackIds || []);
+    const currentBreakMode: AudioPlaybackMode = settings.breakAudioMode || 'sequential';
+    const poolSelectionChanged = currentBreakTrackIdsKey !== this.lastBreakAudioTrackIdsKey;
+    const breakModeChanged = currentBreakMode !== this.lastBreakAudioMode;
+
+    if (poolSelectionChanged || breakModeChanged) {
+      this.lastBreakAudioTrackIdsKey = currentBreakTrackIdsKey;
+      this.lastBreakAudioMode = currentBreakMode;
+      audioStore.reconcileBreakPool(breakModeChanged && currentBreakMode === 'shuffle');
+    }
+
+    // 9. Focus audio source change (Soft White Noise <-> My Music)
     const currentSource = settings.audioSource || 'white-noise';
     if (currentSource !== this.lastAudioSource) {
       this.lastAudioSource = currentSource;

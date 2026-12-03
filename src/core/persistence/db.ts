@@ -3,7 +3,8 @@ import fs from 'fs';
 import path from 'path';
 import { app } from 'electron';
 import { randomUUID } from 'crypto';
-import { SessionRecord, DailyStats } from '../../shared/types';
+import { SessionRecord, DailyStats, TaskItem } from '../../shared/types';
+import { sanitizeTaskDisplayName, normalizeTaskKey, validateNewTaskName } from '../../shared/taskName';
 
 const uuidv4 = () => randomUUID();
 
@@ -97,8 +98,120 @@ export class Database {
       CREATE INDEX IF NOT EXISTS idx_sessions_startedAt ON sessions(startedAt DESC);
       CREATE INDEX IF NOT EXISTS idx_sessions_taskName ON sessions(taskName);
       CREATE INDEX IF NOT EXISTS idx_sessions_status ON sessions(status);
+
+      CREATE TABLE IF NOT EXISTS tasks (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        normalizedName TEXT NOT NULL UNIQUE,
+        createdAt INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_tasks_createdAt ON tasks(createdAt DESC);
     `);
     this.save();
+  }
+
+  getTasks(): TaskItem[] {
+    if (!this.db) return [];
+    const results: TaskItem[] = [];
+    const exactSeen = new Set<string>();
+
+    const taskStmt = this.db.prepare(`
+      SELECT id, name, createdAt
+      FROM tasks
+      ORDER BY createdAt DESC
+    `);
+    while (taskStmt.step()) {
+      const r = taskStmt.getAsObject() as { id: string; name: string; createdAt: number };
+      const name = String(r.name);
+      results.push({
+        id: String(r.id),
+        name,
+        createdAt: Number(r.createdAt || 0),
+        fromHistory: false,
+      });
+      exactSeen.add(name);
+    }
+    taskStmt.free();
+
+    // Include historical distinct task names from sessions without merging or renaming old records
+    const histStmt = this.db.prepare(`
+      SELECT taskName, MAX(startedAt) as lastUsed
+      FROM sessions
+      WHERE taskName IS NOT NULL AND TRIM(taskName) != ''
+      GROUP BY taskName
+      ORDER BY lastUsed DESC
+    `);
+    while (histStmt.step()) {
+      const r = histStmt.getAsObject() as { taskName: string; lastUsed: number };
+      const name = String(r.taskName);
+      if (!exactSeen.has(name)) {
+        results.push({
+          id: `history:${name}`,
+          name,
+          createdAt: Number(r.lastUsed || 0),
+          fromHistory: true,
+        });
+        exactSeen.add(name);
+      }
+    }
+    histStmt.free();
+
+    return results;
+  }
+
+  createTask(rawName: string): { ok: boolean; task?: TaskItem; matchedExisting?: string; error?: string } {
+    if (!this.db) {
+      return { ok: false, error: 'Database not initialized.' };
+    }
+
+    const existing = this.getTasks();
+    const validation = validateNewTaskName(rawName, existing.map(t => t.name));
+
+    if (!validation.valid) {
+      return {
+        ok: false,
+        matchedExisting: validation.matchedExisting,
+        error: validation.error,
+      };
+    }
+
+    const task: TaskItem = {
+      id: uuidv4(),
+      name: validation.displayName,
+      createdAt: Date.now(),
+      fromHistory: false,
+    };
+
+    const stmt = this.db.prepare(`
+      INSERT INTO tasks (id, name, normalizedName, createdAt)
+      VALUES (?, ?, ?, ?)
+    `);
+    stmt.run([task.id, task.name, validation.normalizedKey, task.createdAt]);
+    stmt.free();
+    this.save();
+
+    return { ok: true, task };
+  }
+
+  resolveTaskNameForSession(rawName: string): string {
+    const sanitized = sanitizeTaskDisplayName(rawName);
+    if (!sanitized) return '';
+
+    const existing = this.getTasks();
+    const exact = existing.find(t => t.name === sanitized);
+    if (exact) {
+      return exact.name;
+    }
+
+    const key = normalizeTaskKey(sanitized);
+    const normalizedMatch = existing.find(t => normalizeTaskKey(t.name) === key);
+    if (normalizedMatch) {
+      return normalizedMatch.name;
+    }
+
+    // Brand-new task entered when starting a session: register cleanly
+    const created = this.createTask(sanitized);
+    return created.ok && created.task ? created.task.name : sanitized;
   }
 
   insertSession(record: SessionRecord): void {
